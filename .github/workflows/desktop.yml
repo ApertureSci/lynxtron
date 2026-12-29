@@ -3,7 +3,7 @@ name: macOS and Windows
 on:
   pull_request:
   push:
-    branches: [ci/macos-26, ci/hosted-desktop, feature/linux-gtk4, main]
+    branches: [ci/macos-arm64]
   workflow_dispatch:
 
 permissions:
@@ -23,7 +23,6 @@ jobs:
       matrix:
         include:
           - { platform: darwin, arch: arm64, runner: macos-26 }
-          - { platform: darwin, arch: x64, runner: macos-26-intel }
     env:
       PYTHONUTF8: '1'
       RELEASE_ARGS: >-
