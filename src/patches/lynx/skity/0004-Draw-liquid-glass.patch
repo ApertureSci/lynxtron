@@ -1,0 +1,1228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lynxtron contributors <contributors@lynxtron.local>
+Date: Mon, 28 Dec 2026 22:44:53 +0800
+Subject: [PATCH] [Feature][Skity] Draw liquid glass from the current render
+ target
+
+Share SDR material parameters between the software rasterizer and WGSL.
+Generate mip levels only for draws using blurred samples and translate
+explicit texture LOD to GLSL, MSL and SPIR-V.
+
+TEST: LiquidGlass.*, ShaderWriter.LiquidGlassExplicitLod, CPU and EGL probes
+---
+ GLASS_NOTICE                                  |  24 +++
+ include/skity/render/canvas.hpp               |  16 ++
+ module/wgx/glsl/glsl_ast_printer.cpp          |  15 +-
+ module/wgx/ir/ir_module.h                     |   1 +
+ module/wgx/lower/lower_expr.cpp               |   7 +-
+ module/wgx/msl/msl_ast_printer.cpp            |  14 +-
+ module/wgx/spirv/module_builder.cpp           |   3 +
+ src/render/canvas.cc                          |  16 ++
+ src/render/glass_recipe.hpp                   | 158 ++++++++++++++
+ .../hw/draw/fragment/wgsl_liquid_glass.hpp    | 171 +++++++++++++++
+ src/render/hw/draw/hw_dynamic_rect_draw.cc    |  17 ++
+ src/render/hw/draw/hw_dynamic_rect_draw.hpp   |   5 +
+ src/render/hw/hw_canvas.cc                    |  34 +++
+ src/render/hw/hw_canvas.hpp                   |   1 +
+ src/render/hw/hw_draw.hpp                     |   1 +
+ src/render/hw/hw_draw_pass.hpp                |   1 +
+ src/render/hw/hw_layer.cc                     |  20 +-
+ src/render/hw/hw_layer.hpp                    |   1 +
+ src/render/hw/hw_pipeline_key.hpp             |   3 +-
+ src/render/sw/glass_raster.hpp                | 196 ++++++++++++++++++
+ src/render/sw/sw_canvas.cc                    |  39 ++++
+ src/render/sw/sw_canvas.hpp                   |   1 +
+ .../hw/draw/hw_wgsl_shader_writer_test.cc     |  88 ++++++++
+ 23 files changed, 822 insertions(+), 10 deletions(-)
+ create mode 100644 GLASS_NOTICE
+ create mode 100644 src/render/glass_recipe.hpp
+ create mode 100644 src/render/hw/draw/fragment/wgsl_liquid_glass.hpp
+ create mode 100644 src/render/sw/glass_raster.hpp
+
+diff --git a/GLASS_NOTICE b/GLASS_NOTICE
+new file mode 100644
+index 0000000..11d983f
+--- /dev/null
++++ b/GLASS_NOTICE
+@@ -0,0 +1,24 @@
++Glass material equations and parameters adapted from GoldenGateGlassBackport
++https://github.com/trungkiengrxer/GoldenGateGlassBackport/tree/053d6dc4d435d8bfb7608a28fc5f5bae7b6b4fb7
++
++MIT License
++
++Copyright (c) 2026 Trung Kiên
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/include/skity/render/canvas.hpp b/include/skity/render/canvas.hpp
+index 2bda1d7..7402659 100644
+--- a/include/skity/render/canvas.hpp
++++ b/include/skity/render/canvas.hpp
+@@ -17,6 +17,17 @@
+ 
+ namespace skity {
+ 
++struct GlassStyle {
++  enum class Variant { kRegular, kClear, kSidebar, kMenu, kPopover, kDock };
++  Variant variant = Variant::kRegular;
++  bool dark = false;
++  bool inactive = false;
++  float tint = .5f;
++  float blur = -1.f;  // Negative selects the recipe's size-dependent blur.
++  float refraction = 1.f;
++  float specular = 1.f;
++};
++
+ class Bitmap;
+ class CanvasState;
+ class Pixmap;
+@@ -277,6 +288,10 @@ class SKITY_API Canvas {
+    */
+   void DrawPaint(Paint const& paint);
+ 
++  // Composite the current SDR target before drawing foreground content.
++  // Radius and blur use local canvas units; tint is the diffusion slider [0,1].
++  void DrawLiquidGlass(const Rect& rect, float radius, GlassStyle style);
++
+   /**
+    * @brief         Save current matrix and clip, and allocate a backend render
+    *                target for subsequent drawing.
+@@ -405,6 +420,7 @@ class SKITY_API Canvas {
+                             const float position_x[], const float position_y[],
+                             const Font& font, const Paint& paint) = 0;
+ 
++  virtual void OnDrawLiquidGlass(const Rect&, float, const GlassStyle&) {}
+   virtual void OnDrawPaint(Paint const& paint) = 0;
+ 
+   virtual void OnSave() = 0;
+diff --git a/module/wgx/glsl/glsl_ast_printer.cpp b/module/wgx/glsl/glsl_ast_printer.cpp
+index 9f8f629..6527819 100644
+--- a/module/wgx/glsl/glsl_ast_printer.cpp
++++ b/module/wgx/glsl/glsl_ast_printer.cpp
+@@ -318,14 +318,23 @@ void AstPrinter::Visit(ast::Expression* expression) {
+     case ast::ExpressionType::kFuncCall: {
+       auto* call = static_cast<ast::FunctionCallExp*>(expression);
+ 
+-      if (call->ident->ident->name == "textureSample") {
+-        // textureSample(texture, sampler, uv) -> texture(texture, uv)
++      const bool explicit_lod =
++          call->ident->ident->name == "textureSampleLevel";
++      if (explicit_lod || call->ident->ident->name == "textureSample") {
++        if (call->args.size() != (explicit_lod ? 4u : 3u)) {
++          has_error_ = true;
++          return;
++        }
+         RegisterSampler(call->args[0], call->args[1]);
+ 
+-        ss_ << "texture(";
++        ss_ << (explicit_lod ? "textureLod(" : "texture(");
+         call->args[0]->Accept(this);
+         ss_ << ", ";
+         call->args[2]->Accept(this);
++        if (explicit_lod) {
++          ss_ << ", ";
++          call->args[3]->Accept(this);
++        }
+         ss_ << ")";
+         return;
+       } else if (call->ident->ident->name == "textureLoad") {
+diff --git a/module/wgx/ir/ir_module.h b/module/wgx/ir/ir_module.h
+index f90a365..79f566c 100644
+--- a/module/wgx/ir/ir_module.h
++++ b/module/wgx/ir/ir_module.h
+@@ -169,6 +169,7 @@ enum class BuiltinCallKind {
+   kNone,
+   kAbs,
+   kSign,
++  kLog2,
+   kMin,
+   kMax,
+   kClamp,
+diff --git a/module/wgx/lower/lower_expr.cpp b/module/wgx/lower/lower_expr.cpp
+index e8cf29b..70adc28 100644
+--- a/module/wgx/lower/lower_expr.cpp
++++ b/module/wgx/lower/lower_expr.cpp
+@@ -2128,8 +2128,9 @@ ir::ExprResult Lowerer::LowerBuiltinCallExpression(
+   }
+ 
+   if (symbol->original_name == "abs" || symbol->original_name == "sign" ||
+-      symbol->original_name == "sqrt" || symbol->original_name == "floor" ||
+-      symbol->original_name == "ceil" || symbol->original_name == "round") {
++      symbol->original_name == "log2" || symbol->original_name == "sqrt" ||
++      symbol->original_name == "floor" || symbol->original_name == "ceil" ||
++      symbol->original_name == "round") {
+     if (call->args.size() != 1u) {
+       return ir::ExprResult();
+     }
+@@ -2150,6 +2151,8 @@ ir::ExprResult Lowerer::LowerBuiltinCallExpression(
+       builtin_inst.builtin_call = ir::BuiltinCallKind::kAbs;
+     } else if (symbol->original_name == "sign") {
+       builtin_inst.builtin_call = ir::BuiltinCallKind::kSign;
++    } else if (symbol->original_name == "log2") {
++      builtin_inst.builtin_call = ir::BuiltinCallKind::kLog2;
+     } else if (symbol->original_name == "floor") {
+       builtin_inst.builtin_call = ir::BuiltinCallKind::kFloor;
+     } else if (symbol->original_name == "ceil") {
+diff --git a/module/wgx/msl/msl_ast_printer.cpp b/module/wgx/msl/msl_ast_printer.cpp
+index 94205bd..fe696c7 100644
+--- a/module/wgx/msl/msl_ast_printer.cpp
++++ b/module/wgx/msl/msl_ast_printer.cpp
+@@ -149,13 +149,23 @@ void AstPrinter::Visit(ast::Expression* expression) {
+     case ast::ExpressionType::kFuncCall: {
+       auto* call = static_cast<ast::FunctionCallExp*>(expression);
+ 
+-      if (call->ident->ident->name == "textureSample") {
+-        // textureSample(texture, sampler, uv) -> texture.sample(sampler, uv)
++      const bool explicit_lod =
++          call->ident->ident->name == "textureSampleLevel";
++      if (explicit_lod || call->ident->ident->name == "textureSample") {
++        if (call->args.size() != (explicit_lod ? 4u : 3u)) {
++          has_error_ = true;
++          return;
++        }
+         call->args[0]->Accept(this);
+         ss_ << ".sample(";
+         call->args[1]->Accept(this);
+         ss_ << ",";
+         call->args[2]->Accept(this);
++        if (explicit_lod) {
++          ss_ << ", level(";
++          call->args[3]->Accept(this);
++          ss_ << ")";
++        }
+         ss_ << ")";
+       } else if (call->ident->ident->name == "textureLoad") {
+         if (call->args.size() != 3) {
+diff --git a/module/wgx/spirv/module_builder.cpp b/module/wgx/spirv/module_builder.cpp
+index b23f2fa..22050af 100644
+--- a/module/wgx/spirv/module_builder.cpp
++++ b/module/wgx/spirv/module_builder.cpp
+@@ -1568,6 +1568,7 @@ bool ModuleBuilder::EmitBuiltinCall(const ir::Instruction& inst) {
+   switch (inst.builtin_call) {
+     case ir::BuiltinCallKind::kAbs:
+     case ir::BuiltinCallKind::kSign:
++    case ir::BuiltinCallKind::kLog2:
+     case ir::BuiltinCallKind::kMin:
+     case ir::BuiltinCallKind::kMax:
+     case ir::BuiltinCallKind::kClamp:
+@@ -1831,6 +1832,8 @@ bool ModuleBuilder::EmitBuiltinCall(const ir::Instruction& inst) {
+       return emit_glsl_ext_inst(static_cast<uint32_t>(GLSLstd450FAbs));
+     case ir::BuiltinCallKind::kSign:
+       return emit_glsl_ext_inst(static_cast<uint32_t>(GLSLstd450FSign));
++    case ir::BuiltinCallKind::kLog2:
++      return emit_glsl_ext_inst(static_cast<uint32_t>(GLSLstd450Log2));
+     case ir::BuiltinCallKind::kMax:
+     case ir::BuiltinCallKind::kMin:
+     case ir::BuiltinCallKind::kClamp: {
+diff --git a/src/render/canvas.cc b/src/render/canvas.cc
+index e934430..6625106 100644
+--- a/src/render/canvas.cc
++++ b/src/render/canvas.cc
+@@ -2,6 +2,8 @@
+ // Licensed under the Apache License Version 2.0 that can be found in the
+ // LICENSE file in the root directory of this source tree.
+ 
++#include <algorithm>
++#include <cmath>
+ #include <cstring>
+ #include <memory>
+ #include <skity/graphic/path_builder.hpp>
+@@ -255,6 +257,20 @@ void Canvas::DrawColor(Color4f color, BlendMode mode) {
+ 
+ void Canvas::DrawPaint(const Paint &paint) { this->OnDrawPaint(paint); }
+ 
++void Canvas::DrawLiquidGlass(const Rect &rect, float radius, GlassStyle style) {
++  if (!rect.IsFinite() || rect.IsEmpty() || !std::isfinite(radius) ||
++      !std::isfinite(style.blur) || !std::isfinite(style.tint) ||
++      !std::isfinite(style.refraction) || !std::isfinite(style.specular) ||
++      QuickReject(rect.MakeOutset(56, 56)))
++    return;
++  style.tint = std::clamp(style.tint, 0.f, 1.f);
++  style.blur = std::min(style.blur, 128.f);
++  style.refraction = std::clamp(style.refraction, 0.f, 3.f);
++  style.specular = std::clamp(style.specular, 0.f, 3.f);
++  radius = std::clamp(radius, 0.f, .5f * std::min(rect.Width(), rect.Height()));
++  OnDrawLiquidGlass(rect, radius, style);
++}
++
+ int Canvas::SaveLayer(const Rect &bounds, const Paint &paint) {
+   if (bounds.IsEmpty() || QuickReject(bounds)) {
+     LOGW(
+diff --git a/src/render/glass_recipe.hpp b/src/render/glass_recipe.hpp
+new file mode 100644
+index 0000000..22ef66a
+--- /dev/null
++++ b/src/render/glass_recipe.hpp
+@@ -0,0 +1,158 @@
++// Copyright 2021 The Lynx Authors. All rights reserved.
++// Licensed under the Apache License Version 2.0 that can be found in the
++// LICENSE file in the root directory of this source tree.
++// Material research: GoldenGateGlassBackport 053d6dc4 (see GLASS_NOTICE).
++#ifndef SRC_RENDER_GLASS_RECIPE_HPP
++#define SRC_RENDER_GLASS_RECIPE_HPP
++
++#include <algorithm>
++#include <cmath>
++#include <skity/render/canvas.hpp>
++
++namespace skity {
++
++// Shared by software and all WGSL targets. Keep vec4 order in sync with
++// GlassBlock. Distances are points except the screen-space box and mip radii.
++struct GlassRecipe {
++  Vec4 box;        // physical center and half extents
++  Vec4 shape;      // radius, pixels/point, y orientation, short side
++  Vec4 rays;       // inner amount/height, outer amount/height
++  Vec4 blur;       // base radius, fill LOD, outer opacity, uniform blur flag
++  Vec4 diffusion;  // lighten, darken, normal, 1 - maximum SDR luma
++  Vec4 face;       // saturation, luma coefficient, bias, unused
++  Vec4 bleed;      // reach, LOD, opacity, dark mode
++  Vec4 bleed_color;
++  Vec4 shadows;    // drop radius/opacity, ring opacity, dark rim width
++  Vec4 rim;        // cosine spread, curvature, bias, specular strength
++  Vec4 lights;     // sharp and diffuse cosine spread, gain, dodge scale
++  Vec4 highlight;  // bright lobe grade and enable flag
++
++  static float Saturate(float x) { return std::clamp(x, 0.f, 1.f); }
++  static float Lod(float r) { return std::log2(r < 2 ? 1 + .5f * r : r); }
++  // Y' = black + (white - black) Y; rescale chroma independently, then
++  // composite a neutral fill. Fold all three operations into three scalars.
++  static Vec4 Grade(float black, float white, float sat, float color = 0,
++                    float alpha = 0) {
++    const float k = 1 - alpha;
++    return {sat * k, (white - black - sat) * k, black * k + color * alpha, 0};
++  }
++
++  GlassRecipe(const Rect& dst, float radius, float scale, const GlassStyle& s) {
++    using V = GlassStyle::Variant;
++    const bool clear = s.variant == V::kClear;
++    const bool dock = s.variant == V::kDock;
++    const bool sidebar = s.variant == V::kSidebar;
++    const bool menu = s.variant == V::kMenu;
++    const bool popover = s.variant == V::kPopover;
++    const bool regular = !(clear || dock || sidebar);
++    const bool subdued = regular && s.inactive;
++    const bool inactive = subdued && !popover;
++    const bool dark = s.dark;
++    const float x = std::min(dst.Width(), dst.Height()) / scale;
++    const float size = Saturate((x - 64) / 96);
++    const float low = std::min(2 * s.tint, 1.f);
++    const float high = std::max(2 * s.tint - 1, 0.f);
++    const float texels = 1.6f * scale;
++    box = {dst.CenterX(), dst.CenterY(), dst.Width() / 2, dst.Height() / 2};
++    shape = {radius, scale, 1, x};
++    rays = {-std::min(60.f, x * (dock    ? .18f
++                                 : clear ? .65f
++                                         : .5f)) *
++                s.refraction,
++            popover ? 5.f
++                    : std::min(20.f, x * (dock    ? .08f
++                                          : clear ? .36f
++                                                  : .25f)),
++            std::max(16.f, x * (dock ? .42f : .25f)) * s.refraction,
++            std::max(16.f, x * (dock ? .13f : .2f))};
++
++    float base = 4 * size;
++    if (clear || dock) base = low * (dock ? 1.5f : .75f);
++    if (inactive) base = (menu ? 6.f : 2.f) * (1 + size);
++    // A manual blur replaces both radii, so blur(0px) is a sharp lens.
++    const float fill = s.blur < 0 ? 8.f : s.blur;
++    blur = {texels * (s.blur < 0 ? base : s.blur), Lod(texels * fill),
++            dock                   ? .2f
++            : regular && !inactive ? .6f
++                                   : 0.f,
++            inactive ? 1.f : 0.f};
++    const float blend = (clear || dock) ? 0 : .675f + .225f * low;
++    const float normal = (clear || dock)           ? high
++                         : sidebar && s.tint < .5f ? .25f * (1 + low)
++                                                   : s.tint;
++    const float dark_max = .6f - (.15f + .1f * low) * Saturate((x - 64) / 40);
++    const float max_luma = clear     ? 1.f
++                           : dock    ? (dark ? .75f : 1.f)
++                           : sidebar ? (dark ? 1.f : .85f)
++                           : dark    ? dark_max
++                                     : .94f;
++    diffusion = {dark ? 0.f : blend, dark ? blend : 0.f, normal, 1 - max_luma};
++    if (blend == 0 && normal == 0) blur.y = 0;
++
++    if (clear) {
++      face = Grade(.125f, 1.08f, 1.06f);
++    } else if (dock) {
++      face = dark ? Grade(.05f, .92f, 1.25f, 0, .02f) : Grade(.15f, .9f, 1.25f);
++    } else if (sidebar) {
++      face = dark ? Grade(.1f, .5f, .6f) : Grade(.4f, 1.03f, 1.2f, 1, .2f);
++    } else if (inactive && menu) {
++      face = dark ? Grade(.15f, .3f, 1.3f) : Grade(.8f, .96f, 1.2f, .96f, .04f);
++    } else if (dark) {
++      face = Grade(inactive ? .08f : .125f, 1.125f, 1.3f, .125f * high,
++                   .5f * high);
++    } else {
++      face =
++          Grade(.4f, inactive ? .96f : 1.03f, 1.2f, 1, .2f * low + .3f * high);
++    }
++    const float reach = .35f * x;
++    bleed = {reach, Lod(.5f * texels * std::min(160.f, reach)),
++             (clear || dock || inactive) ? 0.f : size * (dark ? .8f : .5f),
++             dark ? 1.f : 0.f};
++    bleed_color = sidebar
++                      ? (dark ? Grade(.1f, .5f, 1.5f) : Grade(.75f, .9f, 1.5f))
++                      : (dark ? Grade(.125f, .5f, 1) : Grade(.9f, 1, 1.2f));
++    shadows = {4 + 20 * size,
++               regular && !inactive ? .04f + size * (dark ? .56f : .36f) : 0.f,
++               menu || (regular && !inactive) ? .06f : 0.f,
++               (scale > 2 ? 1.6f : 1.f) / scale};
++    constexpr float deg = 3.14159265f / 180;
++    const float spread = (80 + 10 * Saturate((x - 96) / 96)) * deg;
++    rim = {std::cos((subdued                 ? 120
++                     : dark || clear || dock ? 75
++                                             : 106) *
++                    deg),
++           subdued ? 0.f : .5f,
++           sidebar ? 0.f : (scale > 2 ? -.3f : -.25f) * (subdued ? .75f : 1.f),
++           s.specular};
++    const float gain = std::pow(1.2f, 1.f / 2.2f);
++    const float dodge = dock && dark ? 0.f : clear || dock ? .25f : .15f;
++    lights = {std::cos(spread), std::cos(.65f * spread), gain,
++              gain / (1 - dodge)};
++    highlight = dock && dark    ? Grade(.25f, .95f, 1.2f)
++                : clear || dock ? Grade(.15f, dock ? .9f : 1.1f, 1)
++                                : Grade(.125f, .9f, 1);
++    highlight.w = sidebar || subdued ? 0.f : 1.f;
++  }
++
++  float DrawPadding() const {
++    return std::max(shadows.w * 2, shadows.y > 0 ? 8 + 2 * shadows.x : 0.f);
++  }
++  bool NeedsMipmaps() const { return blur.x > 0 || blur.y > 0 || bleed.z > 0; }
++  float ReadPadding() const {
++    const float scale = shape.y;
++    float reach = std::max(DrawPadding(), blur.z > 0 ? rays.z : 0.f);
++    // A large refraction multiplier can send the inner ray past the
++    // opposite edge, particularly on small Clear lenses.
++    reach = std::max(reach, -rays.x - shape.w);
++    float footprint = std::max(blur.x, std::exp2(blur.y));
++    if (bleed.z > 0) {
++      reach = std::max(reach, bleed.x);
++      footprint = std::max(footprint, std::exp2(bleed.y));
++    }
++    return std::ceil(reach * scale + 3 * footprint + 2);
++  }
++};
++static_assert(sizeof(GlassRecipe) == 12 * 4 * sizeof(float),
++              "GlassBlock must match the packed shader uniforms");
++}  // namespace skity
++#endif
+diff --git a/src/render/hw/draw/fragment/wgsl_liquid_glass.hpp b/src/render/hw/draw/fragment/wgsl_liquid_glass.hpp
+new file mode 100644
+index 0000000..9555ff9
+--- /dev/null
++++ b/src/render/hw/draw/fragment/wgsl_liquid_glass.hpp
+@@ -0,0 +1,171 @@
++// Copyright 2021 The Lynx Authors. All rights reserved.
++// Licensed under the Apache License Version 2.0 that can be found in the
++// LICENSE file in the root directory of this source tree.
++// Material research: GoldenGateGlassBackport 053d6dc4 (see GLASS_NOTICE).
++#ifndef SRC_RENDER_HW_DRAW_FRAGMENT_WGSL_LIQUID_GLASS_HPP
++#define SRC_RENDER_HW_DRAW_FRAGMENT_WGSL_LIQUID_GLASS_HPP
++
++#include "src/render/glass_recipe.hpp"
++#include "src/render/hw/draw/hw_wgsl_fragment.hpp"
++#include "src/render/hw/draw/wgx_utils.hpp"
++#include "src/render/hw/hw_draw.hpp"
++#include "src/render/hw/hw_stage_buffer.hpp"
++
++namespace skity {
++class WGSLLiquidGlass final : public HWWGSLFragment {
++ public:
++  explicit WGSLLiquidGlass(const GlassRecipe* recipe)
++      : HWWGSLFragment(Flags::kSnippet), recipe_(recipe) {}
++  HWFunctionBaseKey GetMainKey() const override {
++    return HWFragmentKeyType::kLiquidGlass;
++  }
++  uint32_t NextBindingIndex() const override { return 1; }
++  void WriteFSFunctionsAndStructs(std::stringstream& ss) const override {
++    ss << R"(
++struct GlassBlock {
++  box: vec4<f32>, shape: vec4<f32>, rays: vec4<f32>, blur: vec4<f32>,
++  diffusion: vec4<f32>, face: vec4<f32>, bleed: vec4<f32>, bleedColor: vec4<f32>,
++  shadows: vec4<f32>, rim: vec4<f32>, lights: vec4<f32>, highlight: vec4<f32>,
++};
++fn satGlass(v: f32) -> f32 { return clamp(v, 0.0, 1.0); }
++fn glassLuma(c: vec3<f32>) -> f32 {
++  return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
++}
++fn glassGrade(c: vec3<f32>, m: vec4<f32>) -> vec3<f32> {
++  return c * m.x + vec3<f32>(m.y * glassLuma(c) + m.z);
++}
++fn glassFace(c: vec3<f32>, k: f32, m: vec4<f32>) -> vec3<f32> {
++  let y: f32 = glassLuma(c);
++  let gain: f32 = satGlass(1.0 - y * k);
++  return glassGrade(gain * (c + 0.3 * (1.0 - gain) * (c - vec3<f32>(y))),m);
++}
++fn glassStraight(c: vec4<f32>, fallback: vec3<f32>) -> vec3<f32> {
++  if (c.a > 0.000001) {
++    return c.rgb / c.a;
++  }
++  return fallback;
++}
++fn glassDepth(q: vec2<f32>, r: f32) -> f32 {
++  return r - length(max(q, vec2<f32>(0.0))) - min(max(q.x, q.y), 0.0);
++}
++fn glassRay(d: f32, ray: vec2<f32>) -> f32 {
++  let t: f32 = satGlass(d / max(ray.y, 0.000001));
++  return ray.x * (1.0 - sqrt(t * (2.0 - t)));
++}
++fn glassLod(d: f32, size: f32, b: vec4<f32>) -> f32 {
++  let ramp: f32 = 0.5 * (satGlass((d - 1.0) / max(0.5 * size - 1.0, 0.000001)) + satGlass(d));
++  let r: f32 = b.x * mix(ramp, 1.0, b.w);
++  return log2(max(1.0 + 0.5 * r, r));
++}
++fn glassShadow(v: f32) -> f32 {
++  let x: f32 = clamp(v, -2.0, 2.0);
++  let y: f32 = x * x;
++  return satGlass(0.5 + x * (((0.002954 * y - 0.034454) * y + 0.168213) * y - 0.560547));
++}
++fn glassBand(d: f32, h: f32, fw: f32) -> f32 {
++  return satGlass(0.5 + d/fw) * satGlass(0.5 + (h - d)/fw);
++}
++fn glassPeak(d: f32, h: f32) -> f32 {
++  return select(0.0, 1.0 - 0.75 * satGlass(d/h), d < h);
++}
++fn glassGate(f: f32, s: f32) -> f32 {
++  return satGlass((f - s) / (1.0 - s));
++}
++fn glassCurve(a: f32, k: f32) -> f32 {
++  return a / (1.0 + k * (1.0 - a));
++}
++)";
++  }
++  void WriteFSUniforms(std::stringstream& ss) const override {
++    ss << "@group(1) @binding(0) var<uniform> g: GlassBlock;\n";
++  }
++  void WriteFSMain(std::stringstream& ss) const override {
++    ss << R"(
++  let scale: f32 = g.shape.y;
++  let p: vec2<f32> = (input.frag_pos.xy - g.box.xy) / scale;
++  let corner: vec2<f32> = vec2<f32>(g.shape.x) - g.box.zw / scale;
++  let q: vec2<f32> = abs(p) + corner;
++  let d: f32 = glassDepth(q, g.shape.x);
++  let arc: vec2<f32> = max(q, vec2<f32>(0.0));
++  var n: vec2<f32> = arc / max(length(arc), 0.000001);
++  if (max(q.x, q.y) <= 0.0) {
++    let axis: f32 = select(0.0, 1.0, q.x > q.y);
++    n = vec2<f32>(axis, 1.0 - axis);
++  }
++  n = vec2<f32>(select(1.0, -1.0, p.x < 0.0),
++                select(g.shape.z, -g.shape.z, p.y * g.shape.z < 0.0)) * n;
++  let fw: f32 = max(1.0, abs(n.x) + abs(n.y)) / scale;
++  let coverage: f32 = satGlass(0.5 + d/fw);
++  let stepUV: vec2<f32> = uDstUVMapping.xy;
++  let uv: vec2<f32> = input.frag_pos.xy * stepUV + uDstUVMapping.zw;
++  let dir: vec2<f32> = n * scale * stepUV;
++  let original: vec4<f32> = textureSampleLevel(uDstTexture, uDstSampler, uv, 0.0);
++  let shifted: f32 = glassDepth(abs(p - vec2<f32>(0.0, 8.0 * g.shape.z)) + corner, g.shape.x);
++  let drop: f32 = g.shadows.y * glassShadow(-shifted/g.shadows.x);
++  var transmission: f32 = 1.0 - drop;
++  var surface: vec3<f32> = original.rgb * transmission;
++  if (coverage > 0.0) {
++    let a: f32 = glassRay(d, g.rays.xy);
++    let lodA: f32 = glassLod(d - a, g.shape.w, g.blur);
++    let inner: vec4<f32> = textureSampleLevel(uDstTexture,uDstSampler,uv + dir * a,lodA);
++    var c: vec3<f32> = glassStraight(inner,original.rgb);
++    var fill: vec3<f32> = original.rgb;
++    if (g.blur.y > 0.0) {
++      let off: vec2<f32> = stepUV * vec2<f32>(1.0,g.shape.z) * (0.25 * g.blur.y);
++      let taps: vec4<f32> = textureSampleLevel(uDstTexture,uDstSampler,uv - off,g.blur.y) +
++                            textureSampleLevel(uDstTexture,uDstSampler,uv + off,g.blur.y);
++      fill = glassStraight(taps * 0.5,original.rgb);
++    }
++    c = mix(c + g.diffusion.x * (max(c,fill) - c) + g.diffusion.y * (min(c,fill) - c), fill, g.diffusion.z);
++    if (d < 1.0 && g.blur.z > 0.0) {
++      let b: f32 = glassRay(d, g.rays.zw);
++      let lodB: f32 = glassLod(d - b, g.shape.w, g.blur);
++      let outer: vec4<f32> = textureSampleLevel(uDstTexture,uDstSampler,uv + dir * b,lodB);
++      c = mix(c,outer.rgb + original.rgb * (1.0 - outer.a),satGlass(1.0 - d) * g.blur.z);
++    }
++    var face: vec3<f32> = glassFace(c,g.diffusion.w,g.face);
++    if (g.bleed.z > 0.0) {
++      let reach: f32 = glassRay(d, g.bleed.xx);
++      let edge: vec4<f32> = textureSampleLevel(uDstTexture,uDstSampler,uv + dir * reach,g.bleed.y);
++      let l: f32 = abs(g.bleed.w - satGlass(dot(face,vec3<f32>(0.2125,0.7154,0.0721))));
++      let k: f32 = l * l * satGlass(1.0 + d);
++      face = mix(face,glassGrade(glassStraight(edge,original.rgb),g.bleedColor),g.bleed.z * k * k);
++    }
++    let ring: f32 = g.shadows.z * max(0.0,glassShadow(-shifted * 0.14142) - glassShadow((4.0 - shifted) * 0.14142));
++    surface = mix(surface, face, coverage) * (1.0 - ring * coverage);
++    transmission = transmission * (1.0 - coverage) * (1.0 - ring * coverage);
++  }
++  let z: f32 = d + g.shadows.w;
++  let radial: f32 = glassBand(z,g.shadows.w,fw) * glassPeak(z,g.shadows.w);
++  let shadowH: f32 = satGlass(g.rim.w * (glassCurve(radial * glassGate(n.x,g.rim.x),g.rim.y) +
++                                        glassCurve(radial * glassGate(-n.x,g.rim.x),g.rim.y)));
++  if (shadowH > 0.0 && transmission > 0.0 && g.rim.z < 0.0) {
++    let graded: vec3<f32> = glassFace(original.rgb,g.diffusion.w,g.face);
++    surface = surface + min(vec3<f32>(0.0),graded - original.rgb) * transmission * shadowH;
++  }
++  surface = surface + surface * (vec3<f32>(3.0) - 2.0 * surface) * (g.rim.z * shadowH);
++  let sharp: f32 = glassGate(abs(n.y),g.lights.x) * glassBand(d,1.0,fw) * glassPeak(d,1.0);
++  let soft: f32 = glassGate(abs(n.y),g.lights.y) * glassBand(d,8.0,fw) * satGlass(1.0 - d/8.0);
++  let mask: f32 = satGlass(g.highlight.w * g.rim.w * (sharp + glassCurve(soft,11.333333)));
++  let shine: vec3<f32> = clamp(glassGrade(surface,g.highlight) * g.lights.w,vec3<f32>(-0.75),vec3<f32>(g.lights.z));
++  color = vec4<f32>(clamp(mix(surface,shine,mask),vec3<f32>(0.0),vec3<f32>(1.0)),original.a);
++  if (original.a < 0.998) {
++    color = original;
++  }
++)";
++  }
++  void PrepareCMD(Command* cmd, HWDrawContext* ctx) override {
++    if (!cmd || !cmd->pipeline) return;
++    auto group = cmd->pipeline->GetBindingGroup(1);
++    if (!group) return;
++    auto entry = group->GetEntry(0);
++    if (!entry || !entry->type_definition->SetData(recipe_, sizeof(*recipe_)))
++      return;
++    UploadBindGroup(group->group, entry, cmd, ctx);
++  }
++
++ private:
++  const GlassRecipe* recipe_;
++};
++}  // namespace skity
++#endif
+diff --git a/src/render/hw/draw/hw_dynamic_rect_draw.cc b/src/render/hw/draw/hw_dynamic_rect_draw.cc
+index 0bde230..7882e71 100644
+--- a/src/render/hw/draw/hw_dynamic_rect_draw.cc
++++ b/src/render/hw/draw/hw_dynamic_rect_draw.cc
+@@ -5,6 +5,9 @@
+ #include "src/render/hw/draw/hw_dynamic_rect_draw.hpp"
+ 
+ #include "src/logging.hpp"
++#include "src/render/hw/draw/fragment/wgsl_liquid_glass.hpp"
++#include "src/render/hw/draw/step/color_step.hpp"
++#include "src/render/hw/draw/wgx_utils.hpp"
+ 
+ namespace skity {
+ 
+@@ -19,8 +22,15 @@ HWDynamicRectDraw::HWDynamicRectDraw(
+                       {transform.GetTranslateX(), transform.GetTranslateY()},
+                       paint.GetFillColor(target_space)} {}
+ 
++SamplingOptions HWDynamicRectDraw::GetBackdropSampling() const {
++  if (!glass_) return {};
++  return {FilterMode::kLinear,
++          glass_->NeedsMipmaps() ? MipmapMode::kLinear : MipmapMode::kNone};
++}
++
+ bool HWDynamicRectDraw::OnMergeIfPossible(HWDraw* draw) {
+   const auto& other = *static_cast<const HWDynamicRectDraw*>(draw);
++  if (glass_ || other.glass_) return false;
+   if (!CanMergeSolidPaints(paint_, other.paint_)) {
+     return false;
+   }
+@@ -34,6 +44,13 @@ void HWDynamicRectDraw::OnGenerateDrawStep(ArrayList<HWDrawStep*, 2>& steps,
+                                            HWDrawContext* context) {
+   auto* geometry = context->arena_allocator->Make<WGSLRectGeometry>(
+       first_instance_, additional_instances_);
++  if (glass_) {
++    auto* fragment = context->arena_allocator->Make<WGSLLiquidGlass>(glass_);
++    ConfigureShadingFragment(context, paint_, GetBlendPlan(), fragment);
++    steps.emplace_back(context->arena_allocator->Make<ColorStep>(
++        geometry, fragment, CoverageType::kNone));
++    return;
++  }
+   steps.emplace_back(MakeShapeColorStep(context, geometry, paint_));
+ }
+ 
+diff --git a/src/render/hw/draw/hw_dynamic_rect_draw.hpp b/src/render/hw/draw/hw_dynamic_rect_draw.hpp
+index e6c1413..02872ca 100644
+--- a/src/render/hw/draw/hw_dynamic_rect_draw.hpp
++++ b/src/render/hw/draw/hw_dynamic_rect_draw.hpp
+@@ -15,6 +15,7 @@
+ #include "src/render/hw/draw/hw_dynamic_draw.hpp"
+ 
+ namespace skity {
++struct GlassRecipe;
+ 
+ class HWDynamicRectDraw : public HWDynamicDraw {
+  public:
+@@ -22,6 +23,9 @@ class HWDynamicRectDraw : public HWDynamicDraw {
+                     const Paint& paint,
+                     const std::shared_ptr<const ColorSpace>& target_space);
+ 
++  void SetGlass(const GlassRecipe* recipe) { glass_ = recipe; }
++  SamplingOptions GetBackdropSampling() const override;
++
+   HWDrawType GetDrawType() const override { return HWDrawType::kRect; }
+ 
+  protected:
+@@ -30,6 +34,7 @@ class HWDynamicRectDraw : public HWDynamicDraw {
+                           HWDrawContext* context) override;
+ 
+  private:
++  const GlassRecipe* glass_ = nullptr;
+   Paint paint_;
+   WGSLRectGeometry::Instance first_instance_;
+   std::vector<WGSLRectGeometry::Instance> additional_instances_;
+diff --git a/src/render/hw/hw_canvas.cc b/src/render/hw/hw_canvas.cc
+index d545122..41052d9 100644
+--- a/src/render/hw/hw_canvas.cc
++++ b/src/render/hw/hw_canvas.cc
+@@ -22,6 +22,7 @@
+ #include "src/logging.hpp"
+ #include "src/render/auto_canvas.hpp"
+ #include "src/render/canvas_state.hpp"
++#include "src/render/glass_recipe.hpp"
+ #include "src/render/hw/coverage/coverage_aa_renderer.hpp"
+ #include "src/render/hw/draw/hw_dynamic_coverage_path_draw.hpp"
+ #include "src/render/hw/draw/hw_dynamic_path_clip.hpp"
+@@ -390,6 +391,39 @@ bool HWCanvas::TryPromoteInitialClear(const Paint& paint, const Rect* rect) {
+   return false;
+ }
+ 
++void HWCanvas::OnDrawLiquidGlass(const Rect& rect, float radius,
++                                 const GlassStyle& style) {
++  auto* layer = CurrentLayer();
++  if (!layer || !layer->SupportsTextureCopyDstRead()) return;
++  auto transform = CurrentMatrix();
++  auto physical = layer->GetLayerPhysicalMatrix(transform);
++  Rect dst;
++  if (!physical.OnlyScaleAndTranslate() || !physical.MapRect(&dst, rect) ||
++      !dst.IsFinite() || dst.IsEmpty())
++    return;
++  check_initial_clear_ = false;
++  float scale =
++      std::min(dst.Width() / rect.Width(), dst.Height() / rect.Height());
++  if (!std::isfinite(scale) || scale <= 0) return;
++  auto* recipe = arena_allocator_->Make<GlassRecipe>(dst, radius, scale, style);
++  if (layer->IsBottomLeft()) {
++    recipe->box.y = layer->GetHeight() - dst.CenterY();
++    recipe->shape.z = -1;
++  }
++  float pad = recipe->DrawPadding();
++  Paint paint;
++  auto* draw = arena_allocator_->Make<HWDynamicRectDraw>(
++      transform, rect.MakeOutset(pad, pad), paint, layer->GetColorSpace());
++  draw->SetSampleCount(GetCanvasSampleCount());
++  float halo = recipe->ReadPadding();
++  draw->SetLayerSpaceBounds(dst.MakeOutset(halo, halo));
++  draw->SetGlass(recipe);
++  auto plan = ResolveCoefficientBlendPlan(BlendMode::kSrc);
++  plan.dst_read_strategy = DstReadStrategy::kTextureCopy;
++  draw->SetBlendPlan(plan);
++  layer->AddDraw(draw);
++}
++
+ void HWCanvas::OnDrawRect(Rect const& rect, Paint const& paint) {
+   SKITY_TRACE_EVENT(HWCanvas_OnDrawRect);
+ 
+diff --git a/src/render/hw/hw_canvas.hpp b/src/render/hw/hw_canvas.hpp
+index 1382ba5..889f51d 100644
+--- a/src/render/hw/hw_canvas.hpp
++++ b/src/render/hw/hw_canvas.hpp
+@@ -54,6 +54,7 @@ class HWCanvas : public Canvas, private GlyphDrawTarget {
+ 
+   void OnDrawPath(const Path& path, const Paint& paint) override;
+ 
++  void OnDrawLiquidGlass(const Rect&, float, const GlassStyle&) override;
+   void OnDrawPaint(const Paint& paint) override;
+ 
+   void OnSaveLayer(const Rect& bounds, const Paint& paint) override;
+diff --git a/src/render/hw/hw_draw.hpp b/src/render/hw/hw_draw.hpp
+index f0ba1dc..d99d1e4 100644
+--- a/src/render/hw/hw_draw.hpp
++++ b/src/render/hw/hw_draw.hpp
+@@ -186,6 +186,7 @@ class HWDraw {
+   }
+ 
+   const HWBlendPlan& GetBlendPlan() const { return blend_plan_; }
++  virtual SamplingOptions GetBackdropSampling() const { return {}; }
+ 
+   void SetBlendPlan(const HWBlendPlan& blend_plan) { blend_plan_ = blend_plan; }
+ 
+diff --git a/src/render/hw/hw_draw_pass.hpp b/src/render/hw/hw_draw_pass.hpp
+index 6e94abf..c935e15 100644
+--- a/src/render/hw/hw_draw_pass.hpp
++++ b/src/render/hw/hw_draw_pass.hpp
+@@ -25,6 +25,7 @@ struct DstTextureCopyInfo {
+   std::shared_ptr<GPUTexture> texture;
+   std::shared_ptr<GPUSampler> sampler;
+   Vec4 uv_mapping = {};
++  SamplingOptions sampling;
+ };
+ 
+ struct EmulatedLoadInfo {
+diff --git a/src/render/hw/hw_layer.cc b/src/render/hw/hw_layer.cc
+index 6d5d0f8..b178165 100644
+--- a/src/render/hw/hw_layer.cc
++++ b/src/render/hw/hw_layer.cc
+@@ -92,7 +92,13 @@ void HWLayer::Draw(GPURenderPass* render_pass, GPUCommandBuffer* cmd) {
+ 
+     if (pass->dst_texture_copy_info) {
+       const auto& copy_info = pass->dst_texture_copy_info.value();
+-      OnCopyToDstTexture(cmd, copy_info.texture, copy_info.copy_region);
++      if (copy_info.texture &&
++          OnCopyToDstTexture(cmd, copy_info.texture, copy_info.copy_region) &&
++          copy_info.sampling.mipmap != MipmapMode::kNone) {
++        auto blit = cmd->BeginBlitPass();
++        blit->GenerateMipmaps(copy_info.texture);
++        blit->End();
++      }
+     }
+ 
+     force_load = true;
+@@ -131,6 +137,7 @@ void HWLayer::AddDraw(HWDraw* draw) {
+     auto copy_source_pass = draw_passes_.back();
+     auto& copy_info = copy_source_pass->dst_texture_copy_info.emplace(
+         std::move(dst_texture_copy_info.value()));
++    copy_info.sampling = draw->GetBackdropSampling();
+     auto new_draw_pass = arena_allocator_->Make<HWDrawPass>();
+     new_draw_pass->dst_read_texture_copy_info = &copy_info;
+     new_draw_pass->clip_replay_count = state_.GetRecordedClipCount();
+@@ -276,6 +283,14 @@ HWDrawState HWLayer::OnPrepare(HWDrawContext* context) {
+           static_cast<GPUTextureUsageMask>(GPUTextureUsage::kCopyDst) |
+           static_cast<GPUTextureUsageMask>(GPUTextureUsage::kTextureBinding);
+       desc.storage_mode = GPUTextureStorageMode::kPrivate;
++      if (copy_info.sampling.mipmap != MipmapMode::kNone) {
++        desc.usage |=
++            static_cast<GPUTextureUsageMask>(GPUTextureUsage::kCopySrc);
++        desc.mip_level_count = 1;
++        for (auto n = std::max(desc.width, desc.height); n > 1; n >>= 1) {
++          ++desc.mip_level_count;
++        }
++      }
+       copy_info.texture = gpu_device_->CreateTexture(desc);
+       if (!copy_info.texture) {
+         LOGE(
+@@ -285,7 +300,8 @@ HWDrawState HWLayer::OnPrepare(HWDrawContext* context) {
+         layer_state_ |= HWDrawState::kDrawStateError;
+         continue;
+       }
+-      GPUSamplerDescriptor sampler_desc;
++      auto sampler_desc =
++          GPUSamplerDescriptor::CreateGPUSamplerDescriptor(copy_info.sampling);
+       copy_info.sampler = gpu_device_->CreateSampler(sampler_desc);
+     }
+   }
+diff --git a/src/render/hw/hw_layer.hpp b/src/render/hw/hw_layer.hpp
+index b230c8e..625e443 100644
+--- a/src/render/hw/hw_layer.hpp
++++ b/src/render/hw/hw_layer.hpp
+@@ -99,6 +99,7 @@ class HWLayer : public HWDraw {
+ 
+   ArenaAllocator* GetArenaAllocator() const { return arena_allocator_; }
+ 
++  bool IsBottomLeft() const { return rt_origin_ == LayerRTOrigin::kBottomLeft; }
+   void SetRTOrigin(LayerRTOrigin origin) { rt_origin_ = origin; }
+ 
+   virtual bool SupportsTextureCopyDstRead() const { return false; }
+diff --git a/src/render/hw/hw_pipeline_key.hpp b/src/render/hw/hw_pipeline_key.hpp
+index 1c03d1d..e7715e3 100644
+--- a/src/render/hw/hw_pipeline_key.hpp
++++ b/src/render/hw/hw_pipeline_key.hpp
+@@ -67,7 +67,8 @@ struct HWFragmentKeyType {
+     // 7-11 belonged to the removed text fragments. The remaining IDs were not
+     // renumbered when text moved to geometry and regular paint fragments.
+     kImageFilter = 12,
+-    kLast = kImageFilter,
++    kLiquidGlass = 13,
++    kLast = kLiquidGlass,
+   };
+ };
+ static_assert(HWFragmentKeyType::Value::kLast < 0xFF);
+diff --git a/src/render/sw/glass_raster.hpp b/src/render/sw/glass_raster.hpp
+new file mode 100644
+index 0000000..a2673ae
+--- /dev/null
++++ b/src/render/sw/glass_raster.hpp
+@@ -0,0 +1,196 @@
++// Copyright 2021 The Lynx Authors. All rights reserved.
++// Licensed under the Apache License Version 2.0 that can be found in the
++// LICENSE file in the root directory of this source tree.
++// Material research: GoldenGateGlassBackport 053d6dc4 (see GLASS_NOTICE).
++#ifndef SRC_RENDER_SW_GLASS_RASTER_HPP
++#define SRC_RENDER_SW_GLASS_RASTER_HPP
++#include <skity/graphic/bitmap.hpp>
++#include <vector>
++
++#include "src/render/glass_recipe.hpp"
++
++namespace skity {
++namespace glass {
++inline float Sat(float x) { return GlassRecipe::Saturate(x); }
++inline Vec4 Mix(Vec4 a, Vec4 b, float t) { return a + (b - a) * t; }
++
++// Construct the same floor-half grids as a GPU mip chain. The output is
++// drawn only after all source reads complete, so LOD 0 borrows the bitmap.
++class Pyramid {
++ public:
++  Pyramid(Bitmap& bitmap, Rect src, bool mipmapped)
++      : bitmap_(bitmap), src_(src) {
++    if (!mipmapped) return;
++    int w = src.Width(), h = src.Height();
++    while (w > 1 || h > 1) {
++      w = std::max(1, w / 2);
++      h = std::max(1, h / 2);
++      Level next{w, h, {}};
++      next.colors.reserve(size_t(w) * h);
++      for (int y = 0; y < h; ++y) {
++        for (int x = 0; x < w; ++x) {
++          next.colors.push_back(
++              Bilinear((x + .5f) / w, (y + .5f) / h, levels_.size()));
++        }
++      }
++      levels_.push_back(std::move(next));
++    }
++  }
++  Vec4 Sample(Vec2 p, float lod = 0) const {
++    float u = (p.x - src_.Left()) / src_.Width();
++    float v = (p.y - src_.Top()) / src_.Height();
++    lod = std::clamp(lod, 0.f, float(levels_.size()));
++    size_t l = size_t(lod);
++    Vec4 a = Bilinear(u, v, l);
++    return lod == l ? a : Mix(a, Bilinear(u, v, l + 1), lod - l);
++  }
++
++ private:
++  struct Level {
++    int w, h;
++    std::vector<Vec4> colors;
++  };
++  Vec4 Bilinear(float u, float v, size_t l) const {
++    const Level* level = l ? &levels_[l - 1] : nullptr;
++    int w = level ? level->w : int(src_.Width());
++    int h = level ? level->h : int(src_.Height());
++    float x = std::clamp(u * w - .5f, 0.f, float(w - 1));
++    float y = std::clamp(v * h - .5f, 0.f, float(h - 1));
++    int i = int(x), j = int(y);
++    int i1 = std::min(i + 1, w - 1), j1 = std::min(j + 1, h - 1);
++    auto at = [&](int col, int row) {
++      return level ? level->colors[size_t(row) * w + col]
++                   : Color4fFromColor(
++                         bitmap_.GetPixel(src_.Left() + col, src_.Top() + row));
++    };
++    return Mix(Mix(at(i, j), at(i1, j), x - i),
++               Mix(at(i, j1), at(i1, j1), x - i), y - j);
++  }
++  Bitmap& bitmap_;
++  Rect src_;
++  std::vector<Level> levels_;
++};
++
++inline float Luma(Vec4 c) { return .2126f * c.x + .7152f * c.y + .0722f * c.z; }
++inline Vec4 Grade(Vec4 c, Vec4 m) {
++  return c * m.x + Vec4(m.y * Luma(c) + m.z);
++}
++inline Vec4 Face(Vec4 c, const GlassRecipe& g) {
++  float l = Luma(c), gain = Sat(1 - l * g.diffusion.w);
++  return Grade(gain * (c + (c - Vec4(l)) * (.3f * (1 - gain))), g.face);
++}
++inline float Ray(float d, float amount, float height) {
++  float t = Sat(d / std::max(height, .000001f));
++  return amount * (1 - std::sqrt(t * (2 - t)));
++}
++inline float Shadow(float v) {
++  float x = std::clamp(v, -2.f, 2.f), y = x * x;
++  return Sat(.5f +
++             x * (((.002954f * y - .034454f) * y + .168213f) * y - .560547f));
++}
++
++inline Vec4 Shade(const GlassRecipe& g, const Pyramid& src, Vec2 pt) {
++  const float r = g.shape.x, scale = g.shape.y;
++  const float x = (pt.x - g.box.x) / scale, y = (pt.y - g.box.y) / scale;
++  const float qx = std::abs(x) + r - g.box.z / scale;
++  const float qy = std::abs(y) + r - g.box.w / scale;
++  float ax = std::max(qx, 0.f), ay = std::max(qy, 0.f);
++  auto depth = [&](float b) {
++    float a = std::max(b, 0.f);
++    return r - std::sqrt(ax * ax + a * a) - std::min(std::max(qx, b), 0.f);
++  };
++  const float d = depth(qy);
++  const float shifted = depth(std::abs(y - 8) + r - g.box.w / scale);
++  float len = std::sqrt(ax * ax + ay * ay);
++  Vec2 n = len > 0   ? Vec2{ax / len, ay / len}
++           : qx > qy ? Vec2{1, 0}
++                     : Vec2{0, 1};
++  const float fw = std::max(1.f, n.x + n.y) / scale;
++  const float coverage = Sat(.5f + d / fw);
++  const Vec2 dir{std::copysign(n.x, x) * scale, std::copysign(n.y, y) * scale};
++  Vec4 original = src.Sample(pt);
++  // Isolated layers can have transparent margins. Preserve them instead
++  // of overwriting the entire readback rectangle with opaque pixels.
++  if (original.w < .998f) return original;
++  // Mip levels can straddle a transparent margin on an isolated layer.
++  auto straight = [original](Vec4 c) {
++    return c.w > .000001f ? c / c.w : original;
++  };
++  float transmission = 1 - g.shadows.y * Shadow(-shifted / g.shadows.x);
++  Vec4 surface = original * transmission;
++  if (coverage > 0) {
++    auto ray = [&](float amt, float h) {
++      const float shift = Ray(d, amt, h), z = d - shift;
++      const float ramp =
++          .5f *
++          (Sat(z) + Sat((z - 1) / std::max(.5f * g.shape.w - 1, .000001f)));
++      return src.Sample(pt + dir * shift,
++                        GlassRecipe::Lod(g.blur.x * (g.blur.w ? 1 : ramp)));
++    };
++    Vec4 c = straight(ray(g.rays.x, g.rays.y));
++    Vec4 fill = original;
++    if (g.blur.y > 0) {
++      Vec2 off{g.blur.y * .25f, g.blur.y * .25f};
++      fill = straight(
++          (src.Sample(pt - off, g.blur.y) + src.Sample(pt + off, g.blur.y)) *
++          .5f);
++    }
++    for (int i = 0; i < 3; ++i) {
++      float diff = fill[i] - c[i];
++      c[i] += diff * (diff > 0 ? g.diffusion.x : g.diffusion.y);
++    }
++    c = Mix(c, fill, g.diffusion.z);
++    if (d < 1 && g.blur.z > 0) {
++      Vec4 outer = ray(g.rays.z, g.rays.w);
++      c = Mix(c, outer + original * (1 - outer.w), Sat(1 - d) * g.blur.z);
++    }
++    Vec4 face = Face(c, g);
++    if (g.bleed.z > 0) {
++      Vec4 edge =
++          src.Sample(pt + dir * Ray(d, g.bleed.x, g.bleed.x), g.bleed.y);
++      float t =
++          g.bleed.w - Sat(.2125f * face.x + .7154f * face.y + .0721f * face.z);
++      float k = t * t * Sat(1 + d);
++      face = Mix(face, Grade(straight(edge), g.bleed_color), g.bleed.z * k * k);
++    }
++    float ring =
++        g.shadows.z * std::max(0.f, Shadow(-shifted * .14142f) -
++                                        Shadow((4 - shifted) * .14142f));
++    surface = Mix(surface, face, coverage) * (1 - ring * coverage);
++    transmission *= (1 - coverage) * (1 - ring * coverage);
++  }
++  auto band = [fw](float z, float h) {
++    return Sat(.5f + z / fw) * Sat(.5f + (h - z) / fw);
++  };
++  auto peak = [](float z, float h) {
++    return z < h ? 1 - .75f * Sat(z / h) : 0.f;
++  };
++  auto gate = [](float f, float s) { return Sat((f - s) / (1 - s)); };
++  auto curve = [](float a, float k) { return a / (1 + k * (1 - a)); };
++  float z = d + g.shadows.w;
++  float radial = band(z, g.shadows.w) * peak(z, g.shadows.w);
++  float shadow_h = curve(radial * gate(n.x, g.rim.x), g.rim.y) +
++                   curve(radial * gate(-n.x, g.rim.x), g.rim.y);
++  shadow_h = Sat(shadow_h * g.rim.w);
++  // Apply the negative-bias grade to the visible backdrop under the rim.
++  if (shadow_h > 0 && transmission > 0 && g.rim.z < 0) {
++    Vec4 graded = Face(original, g);
++    for (int i = 0; i < 3; ++i)
++      surface[i] +=
++          std::min(0.f, graded[i] - original[i]) * transmission * shadow_h;
++  }
++  surface += surface * (Vec4(3) - surface * 2.f) * (g.rim.z * shadow_h);
++  float sharp = gate(n.y, g.lights.x) * band(d, 1) * peak(d, 1);
++  float soft = gate(n.y, g.lights.y) * band(d, 8) * Sat(1 - d / 8);
++  float mask = Sat(g.highlight.w * g.rim.w * (sharp + curve(soft, 11.333333f)));
++  Vec4 shine = Grade(surface, g.highlight) * g.lights.w;
++  for (int i = 0; i < 3; ++i)
++    surface[i] =
++        Sat(surface[i] +
++            mask * (std::clamp(shine[i], -.75f, g.lights.z) - surface[i]));
++  surface.w = 1;
++  return surface;
++}
++}  // namespace glass
++}  // namespace skity
++#endif
+diff --git a/src/render/sw/sw_canvas.cc b/src/render/sw/sw_canvas.cc
+index 7bc3b34..90a452b 100644
+--- a/src/render/sw/sw_canvas.cc
++++ b/src/render/sw/sw_canvas.cc
+@@ -20,6 +20,7 @@
+ #include "src/effect/pixmap_shader.hpp"
+ #include "src/graphic/color_transform.hpp"
+ #include "src/render/paint_order.hpp"
++#include "src/render/sw/glass_raster.hpp"
+ #include "src/render/sw/sw_raster.hpp"
+ #include "src/render/sw/sw_span_brush.hpp"
+ #include "src/render/sw/sw_stack_blur.hpp"
+@@ -638,6 +639,44 @@ void SWCanvas::StrokeGlyphs(uint32_t count, const GlyphID* glyphs,
+   }
+ }
+ 
++void SWCanvas::OnDrawLiquidGlass(const Rect& rect, float radius,
++                                 const GlassStyle& style) {
++  if (auto* layer = PeekLayerStack()) {
++    layer->canvas->DrawLiquidGlass(rect, radius, style);
++    return;
++  }
++  auto matrix = CurrentTransform();
++  Rect dst;
++  if (!matrix.OnlyScaleAndTranslate() || !matrix.MapRect(&dst, rect) ||
++      !dst.IsFinite() || dst.IsEmpty())
++    return;
++  float scale =
++      std::min(dst.Width() / rect.Width(), dst.Height() / rect.Height());
++  if (!std::isfinite(scale) || scale <= 0) return;
++  GlassRecipe recipe(dst, radius, scale, style);
++  float pad = recipe.DrawPadding() * scale, halo = recipe.ReadPadding();
++  Rect area = dst.MakeOutset(pad, pad), src = dst.MakeOutset(halo, halo);
++  Rect target = Rect::MakeWH(Width(), Height());
++  if (!area.Intersect(target) || !src.Intersect(target)) return;
++  area.RoundOut();
++  src.RoundOut();
++  glass::Pyramid pyramid(*bitmap_, src, recipe.NeedsMipmaps());
++  Bitmap output(area.Width(), area.Height(), AlphaType::kPremul_AlphaType);
++  for (unsigned y = 0; y < output.Height(); ++y) {
++    for (unsigned x = 0; x < output.Width(); ++x) {
++      Vec2 pt{area.Left() + x + .5f, area.Top() + y + .5f};
++      output.SetPixel(x, y, glass::Shade(recipe, pyramid, pt));
++    }
++  }
++  Save();
++  SetMatrix(Matrix::Translate(global_offset_.x, global_offset_.y));
++  Paint paint;
++  paint.SetBlendMode(BlendMode::kSrc);
++  DrawImage(Image::MakeImage(output.GetPixmap()), area.Left(), area.Top(),
++            SamplingOptions(), &paint);
++  Restore();
++}
++
+ void SWCanvas::OnDrawImageRect(std::shared_ptr<Image> image, const Rect& src,
+                                const Rect& dst, const SamplingOptions& sampling,
+                                Paint const* paint) {
+diff --git a/src/render/sw/sw_canvas.hpp b/src/render/sw/sw_canvas.hpp
+index 14d4fbe..8ec5918 100644
+--- a/src/render/sw/sw_canvas.hpp
++++ b/src/render/sw/sw_canvas.hpp
+@@ -76,6 +76,7 @@ class SWCanvas : public Canvas {
+ 
+   void OnDrawPath(const Path& path, const Paint& paint) override;
+ 
++  void OnDrawLiquidGlass(const Rect&, float, const GlassStyle&) override;
+   void OnDrawPaint(const Paint& paint) override;
+ 
+   void OnSaveLayer(const Rect& bounds, const Paint& paint) override;
+diff --git a/test/ut/render/hw/draw/hw_wgsl_shader_writer_test.cc b/test/ut/render/hw/draw/hw_wgsl_shader_writer_test.cc
+index e20403f..1c1b150 100644
+--- a/test/ut/render/hw/draw/hw_wgsl_shader_writer_test.cc
++++ b/test/ut/render/hw/draw/hw_wgsl_shader_writer_test.cc
+@@ -17,11 +17,13 @@
+ 
+ #include "src/effect/pixmap_shader.hpp"
+ #include "src/render/hw/draw/fragment/wgsl_gradient_fragment.hpp"
++#include "src/render/hw/draw/fragment/wgsl_liquid_glass.hpp"
+ #include "src/render/hw/draw/fragment/wgsl_solid_color.hpp"
+ #include "src/render/hw/draw/fragment/wgsl_solid_vertex_color.hpp"
+ #include "src/render/hw/draw/fragment/wgsl_texture_fragment.hpp"
+ #include "src/render/hw/draw/geometry/wgsl_coverage_aa_tile_geometry.hpp"
+ #include "src/render/hw/draw/geometry/wgsl_path_geometry.hpp"
++#include "src/render/hw/draw/geometry/wgsl_rect_geometry.hpp"
+ #include "src/render/hw/draw/geometry/wgsl_rrect_geometry.hpp"
+ #include "src/render/hw/draw/geometry/wgsl_tess_path_fill_geometry.hpp"
+ #include "src/render/hw/draw/geometry/wgsl_tess_path_stroke_geometry.hpp"
+@@ -2654,6 +2656,92 @@ TEST(ShaderWriter, PathWithSolidColorAndTextureCopyProgrammableBlending) {
+             std::string::npos);
+ }
+ 
++TEST(LiquidGlass, RecipeAnchors) {
++  // GoldenGateGlassBackport 053d6dc4, gg27_params (SDR, one pixel/pt).
++  skity::GlassStyle style;
++  const auto rect = skity::Rect::MakeWH(200, 160);
++  skity::GlassRecipe regular(rect, 32, 1, style);
++  EXPECT_FLOAT_EQ(regular.rays.x, -60);
++  EXPECT_FLOAT_EQ(regular.rays.y, 20);
++  EXPECT_FLOAT_EQ(regular.rays.z, 40);
++  EXPECT_FLOAT_EQ(regular.blur.x, 6.4f);
++  EXPECT_FLOAT_EQ(regular.diffusion.x, .9f);
++  EXPECT_FLOAT_EQ(regular.face.z, .52f);
++  EXPECT_FLOAT_EQ(regular.shadows.x, 24);
++  EXPECT_FLOAT_EQ(regular.bleed.z, .5f);
++  style.tint = 0;
++  skity::GlassRecipe low(rect, 32, 1, style);
++  EXPECT_FLOAT_EQ(low.diffusion.x, .675f);
++  EXPECT_FLOAT_EQ(low.face.z, .4f);
++  style.dark = true;
++  style.tint = .25f;
++  skity::GlassRecipe dark(rect, 32, 1, style);
++  EXPECT_NEAR(dark.diffusion.w, .6f, 1e-6f);
++  EXPECT_FLOAT_EQ(dark.bleed.z, .8f);
++  style.variant = skity::GlassStyle::Variant::kClear;
++  style.tint = 0;
++  skity::GlassRecipe clear(rect, 32, 1, style);
++  EXPECT_FLOAT_EQ(clear.face.z, .125f);
++  EXPECT_FALSE(clear.NeedsMipmaps());
++  EXPECT_FLOAT_EQ(clear.blur.y, 0);
++  style.refraction = 3;
++  skity::GlassRecipe prism(skity::Rect::MakeWH(64, 64), 32, 1, style);
++  EXPECT_GE(prism.ReadPadding(), 64 * (.65f * 3 - 1));
++  style.refraction = 1;
++  style.tint = .75f;
++  skity::GlassRecipe scaled(rect, 32, 2, style);
++  EXPECT_FLOAT_EQ(scaled.rays.x, -52);
++  EXPECT_FLOAT_EQ(scaled.blur.x, 2.4f);
++  EXPECT_FLOAT_EQ(scaled.diffusion.z, .5f);
++  EXPECT_TRUE(scaled.NeedsMipmaps());
++}
++
++TEST(LiquidGlass, TransparentMargins) {
++  skity::Bitmap bitmap(100, 100, skity::AlphaType::kPremul_AlphaType);
++  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
++  canvas->DrawColor(skity::Color_TRANSPARENT, skity::BlendMode::kSrc);
++  skity::Paint paint;
++  paint.SetColor(skity::Color_WHITE);
++  canvas->DrawRect(skity::Rect::MakeXYWH(30, 30, 40, 40), paint);
++  bitmap.SetPixel(25, 45, skity::ColorSetARGB(128, 0, 64, 0));
++  skity::GlassStyle style;
++  style.blur = 16;
++  canvas->DrawLiquidGlass(skity::Rect::MakeXYWH(10, 10, 80, 80), 20, style);
++  canvas->Flush();
++  EXPECT_EQ(bitmap.GetPixel(15, 45), skity::Color_TRANSPARENT);
++  EXPECT_EQ(bitmap.GetPixel(25, 45), skity::ColorSetARGB(128, 0, 64, 0));
++  EXPECT_GT(ColorGetG(bitmap.GetPixel(31, 45)), 240);
++}
++
++TEST(ShaderWriter, LiquidGlassExplicitLod) {
++  skity::WGSLRectGeometry::Instance rect{};
++  std::vector<skity::WGSLRectGeometry::Instance> instances;
++  skity::WGSLRectGeometry geometry(rect, instances);
++  skity::WGSLLiquidGlass fragment(nullptr);
++  fragment.SetProgrammableBlending(skity::WGXProgrammableBlending::Make(
++      skity::BlendMode::kSrc, skity::DstReadStrategy::kTextureCopy));
++  skity::HWWGSLShaderWriter writer{&geometry, &fragment};
++  auto fs = writer.GenFSSourceWGSL();
++  auto program = wgx::Program::Parse(fs);
++  ASSERT_NE(program, nullptr);
++  if (auto error = program->GetDiagnosis()) {
++    FAIL() << error->message << " at " << error->line << ":" << error->column;
++  }
++  wgx::GlslOptions opts;
++  opts.standard = wgx::GlslOptions::Standard::kDesktop;
++  opts.major_version = 4;
++  opts.minor_version = 1;
++  auto gl = program->WriteToGlsl("fs_main", opts);
++  ASSERT_TRUE(gl.success);
++  EXPECT_NE(gl.content.find("textureLod("), std::string::npos);
++  auto metal = program->WriteToMsl("fs_main", {});
++  ASSERT_TRUE(metal.success);
++  EXPECT_NE(metal.content.find("level("), std::string::npos);
++#ifdef WGX_SPIRV
++  EXPECT_TRUE(program->WriteToSpirv("fs_main", {}).success);
++#endif
++}
++
+ TEST(ShaderWriter, PathAAPlusTextureCopyBlendsWithFragmentMask) {
+   auto path = MakePath();
+   skity::Paint paint;

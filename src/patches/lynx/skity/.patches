@@ -1,3 +1,6 @@
 0001-Remove-WUFFS_IMPLEMENTATION-to-avoid-duplicate-symbols.patch
 0002-Add-string-include-for-windows-build.patch
 0003-Use-GN-fontconfig-when-exporting-Skity-sources.patch
+0004-Draw-liquid-glass.patch
+0005-Isolate-Linux-GL-dispatch.patch
+0006-Cache-Linux-font-requests.patch

@@ -1,0 +1,65 @@
+.panel {
+  border-radius: 48px;
+  backdrop-filter: glass(regular, tint(var(--amount)));
+}
+.dark {
+  backdrop-filter: glass(regular, tint(var(--amount)), appearance(dark));
+}
+.low {
+  --amount: 0%;
+}
+.mid {
+  --amount: 50%;
+}
+.high {
+  --amount: 100%;
+}
+.lens {
+  --focus: 0px;
+  border-radius: 48px;
+  backdrop-filter: glass(blur(var(--focus)), tint(0%));
+}
+.switch {
+  backdrop-filter: glass(tint(var(--amount)));
+}
+.disabled {
+  backdrop-filter: none;
+}
+.clear {
+  backdrop-filter: glass(clear, tint(0%));
+}
+.sidebar {
+  backdrop-filter: glass(sidebar, appearance(dark));
+}
+.menu {
+  backdrop-filter: glass(menu, state(inactive));
+}
+.priority {
+  backdrop-filter: glass(popover, tint(var(--missing, 25%))) !important;
+}
+.default {
+  backdrop-filter: glass();
+}
+.dock {
+  --material: glass(dock);
+  backdrop-filter: var(--material);
+}
+.flat {
+  border-radius: 48px;
+  backdrop-filter: glass(blur(0), tint(0%), refraction(0%), specular(0%));
+}
+.prism {
+  border-radius: 32px;
+  backdrop-filter: glass(clear, tint(0%));
+}
+.frosted {
+  border-radius: 32px;
+  backdrop-filter: glass(
+    regular,
+    tint(50%),
+    appearance(dark),
+    blur(16px),
+    refraction(120%),
+    specular(80%)
+  );
+}

@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lynxtron contributors <contributors@lynxtron.local>
+Date: Tue, 29 Dec 2026 02:30:00 +0800
+Subject: [PATCH] [Performance][Skity] Cache Linux font requests per manager
+
+Repeated CSS family checks scan every installed font before the existing
+typeface cache is reached. Reuse style sets, including empty results,
+and resolved typefaces for the same Fontconfig snapshot. Keep character
+and language fallback independent of the family cache.
+
+TEST: FontManagerFontConfigTest.*, FontConfigCjkTest.*, GTK Playground navigation
+---
+ src/text/ports/linux/font_manager_fontconfig.cc | 64 +++++++++++++++++++++++--
+ test/ut/text/font_manager_fontconfig_test.cc    | 32 +++++++++++++
+ 2 files changed, 93 insertions(+), 3 deletions(-)
+
+diff --git a/src/text/ports/linux/font_manager_fontconfig.cc b/src/text/ports/linux/font_manager_fontconfig.cc
+index 33e1a6d..aa63b2d 100644
+--- a/src/text/ports/linux/font_manager_fontconfig.cc
++++ b/src/text/ports/linux/font_manager_fontconfig.cc
+@@ -11,11 +11,14 @@
+ #include <array>
+ #include <cstdlib>
+ #include <filesystem>
++#include <functional>
+ #include <list>
+ #include <mutex>
++#include <optional>
+ #include <set>
+ #include <utility>
+ 
++#include "src/base/lru_cache.hpp"
+ #include "src/logging.hpp"
+ #include "src/text/ports/linux/fontconfig_cjk_rules.hpp"
+ #include "src/text/ports/typeface_freetype.hpp"
+@@ -476,6 +479,30 @@ class FontStyleSetFontConfig final : public FontStyleSet {
+   FontSet fonts_;
+ };
+ 
++// A null family requests the Fontconfig default. An explicit empty name is
++// a strict family lookup, so it must have a different key.
++struct FontRequest {
++  explicit FontRequest(const char* name, FontStyle style = FontStyle())
++      : style(style) {
++    if (name) {
++      family.emplace(name);
++    }
++  }
++
++  bool operator==(const FontRequest& other) const {
++    return family == other.family && style == other.style;
++  }
++  bool operator!=(const FontRequest& other) const { return !(*this == other); }
++  size_t hash() const {
++    return std::hash<std::optional<std::string>>{}(family) ^
++           (style.weight() << 8) ^ (style.width() << 2) ^ style.slant();
++  }
++  bool Cacheable() const { return !family || family->size() <= 256; }
++
++  std::optional<std::string> family;
++  FontStyle style;
++};
++
+ class FontManagerFontConfig final : public FontManager {
+  public:
+   explicit FontManagerFontConfig(Config config)
+@@ -529,6 +556,10 @@ class FontManagerFontConfig final : public FontManager {
+       return nullptr;
+     }
+     FCLock lock(FontConfigMutex());
++    FontRequest key(name);
++    if (auto* cached = families_.Find(key)) {
++      return *cached;
++    }
+     Pattern request(FcPatternCreate());
+     if (!request ||
+         !FcPatternAddString(request.get(), FC_FAMILY, FCString(name)) ||
+@@ -542,6 +573,7 @@ class FontManagerFontConfig final : public FontManager {
+     if (!constraint || !matches) {
+       return nullptr;
+     }
++    bool cacheable = key.Cacheable();
+     for (FcSetName set : {FcSetSystem, FcSetApplication}) {
+       FcFontSet* fonts = FcConfigGetFonts(state_->config.get(), set);
+       if (!fonts) {
+@@ -549,7 +581,12 @@ class FontManagerFontConfig final : public FontManager {
+       }
+       for (int i = 0; i < fonts->nfont; ++i) {
+         FcPattern* font = fonts->fonts[i];
+-        if (FamilyMatches(font, constraint.get()) && state_->Accessible(font)) {
++        if (FamilyMatches(font, constraint.get())) {
++          if (!state_->Accessible(font)) {
++            // A temporary file access failure should be retried.
++            cacheable = false;
++            continue;
++          }
+           Pattern prepared(
+               FcFontRenderPrepare(state_->config.get(), request.get(), font));
+           if (!prepared || !FcFontSetAdd(matches.get(), prepared.get())) {
+@@ -559,7 +596,13 @@ class FontManagerFontConfig final : public FontManager {
+         }
+       }
+     }
+-    return std::make_shared<FontStyleSetFontConfig>(state_, std::move(matches));
++    auto styles =
++        std::make_shared<FontStyleSetFontConfig>(state_, std::move(matches));
++    // Empty sets are common when a CSS fallback list targets several OSes.
++    if (cacheable) {
++      families_.Insert(key, styles);
++    }
++    return styles;
+   }
+ 
+   std::shared_ptr<Typeface> OnMatchFamilyStyle(
+@@ -568,6 +611,12 @@ class FontManagerFontConfig final : public FontManager {
+       return nullptr;
+     }
+     FCLock lock(FontConfigMutex());
++    FontRequest key(name, style);
++    if (auto* cached = styles_.Find(key)) {
++      if (auto face = cached->lock()) {
++        return face;
++      }
++    }
+     Pattern request(FcPatternCreate());
+     if (!request ||
+         (name &&
+@@ -588,7 +637,11 @@ class FontManagerFontConfig final : public FontManager {
+         !state_->Accessible(match.get())) {
+       return nullptr;
+     }
+-    return state_->MakeTypeface(std::move(match));
++    auto face = state_->MakeTypeface(std::move(match));
++    if (face && key.Cacheable()) {
++      styles_.Insert(key, face);
++    }
++    return face;
+   }
+ 
+   std::shared_ptr<Typeface> OnMatchFamilyStyleCharacter(
+@@ -680,6 +733,11 @@ class FontManagerFontConfig final : public FontManager {
+ 
+  private:
+   std::shared_ptr<FontConfigState> state_;
++  // Each manager owns one fixed FcConfig snapshot. Cache requests under
++  // FontConfigMutex here, outside the state retained by each style set.
++  // Weak references leave typeface retention to FontConfigState's LRU.
++  mutable LRUCache<FontRequest, std::shared_ptr<FontStyleSet>> families_{32};
++  mutable LRUCache<FontRequest, std::weak_ptr<Typeface>> styles_{64};
+ };
+ 
+ }  // namespace
+diff --git a/test/ut/text/font_manager_fontconfig_test.cc b/test/ut/text/font_manager_fontconfig_test.cc
+index 844f450..0465fb4 100644
+--- a/test/ut/text/font_manager_fontconfig_test.cc
++++ b/test/ut/text/font_manager_fontconfig_test.cc
+@@ -153,6 +153,38 @@ TEST_F(FontManagerFontConfigTest, EnumeratesFamiliesAndStyles) {
+   EXPECT_EQ(style_names.size(), 3u);
+ }
+ 
++TEST_F(FontManagerFontConfigTest, CachesFamilyHitsAndMissesPerManager) {
++  auto present = manager_->MatchFamily("Source Sans Pro");
++  auto absent = manager_->MatchFamily("Harness Missing");
++  ASSERT_GT(present->Count(), 0);
++  ASSERT_EQ(absent->Count(), 0);
++  EXPECT_EQ(manager_->MatchFamily("Source Sans Pro"), present);
++  EXPECT_EQ(manager_->MatchFamily("Harness Missing"), absent);
++
++  auto empty =
++      MakeFontManagerFontConfig(WriteConfig("empty.conf", false).c_str());
++  ASSERT_NE(empty, nullptr);
++  EXPECT_EQ(empty->MatchFamily("Source Sans Pro")->Count(), 0);
++  for (int i = 0; i < 64; ++i) {
++    manager_->MatchFamily(("Missing " + std::to_string(i)).c_str());
++  }
++  EXPECT_EQ(present.use_count(), 1);
++  EXPECT_EQ(absent.use_count(), 1);
++  EXPECT_NE(present->CreateTypeface(0), nullptr);
++}
++
++TEST_F(FontManagerFontConfigTest, CachedStylesKeepDefaultAndVariantsDistinct) {
++  ASSERT_NE(manager_->GetDefaultTypeface(FontStyle()), nullptr);
++  EXPECT_EQ(manager_->MatchFamilyStyle("", FontStyle()), nullptr);
++  for (const auto& style :
++       {FontStyle::Normal(), FontStyle::Bold(), FontStyle::Italic()}) {
++    auto face = manager_->MatchFamilyStyle("Source Sans Pro", style);
++    ASSERT_NE(face, nullptr);
++    EXPECT_EQ(face->GetFontStyle(), style);
++    EXPECT_EQ(manager_->MatchFamilyStyle("Source Sans Pro", style), face);
++  }
++}
++
+ TEST_F(FontManagerFontConfigTest, FamilyAndStyleIndicesAreBounded) {
+   EXPECT_TRUE(manager_->GetFamilyName(-1).empty());
+   EXPECT_TRUE(manager_->GetFamilyName(manager_->CountFamilies()).empty());

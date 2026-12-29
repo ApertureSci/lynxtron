@@ -1,0 +1,981 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lynxtron contributors <contributors@lynxtron.local>
+Date: Mon, 28 Dec 2026 22:44:54 +0800
+Subject: [PATCH] [Feature][Clay] Composite CSS glass behind view content
+
+Decode the desktop backdrop-filter extension before style resolution.
+Keep the destination read in the compositor so foreground children
+stay sharp and changes to underlying pixels invalidate the glass.
+
+TEST: CSS parser, stylesheet, binary decoder and Linux UI export
+---
+ clay/flow/layers/backdrop_filter_layer.cc     |  47 ++++++--
+ clay/flow/layers/backdrop_filter_layer.h      |  37 +++++++
+ clay/ui/component/base_view.cc                |  21 ++++
+ clay/ui/component/css_property.cc             |  20 ++++
+ clay/ui/component/keywords.in                 |   5 +
+ clay/ui/compositing/frame_builder.cc          |   5 +
+ clay/ui/compositing/frame_builder.h           |   2 +
+ clay/ui/compositing/pending_effect_layer.cc   |   6 ++
+ clay/ui/compositing/pending_effect_layer.h    |   7 ++
+ clay/ui/painter/painting_context.cc           |  15 +++
+ clay/ui/rendering/render_object.h             |  13 ++-
+ core/renderer/css/computed_css_style.cc       |  19 ++++
+ core/renderer/css/computed_css_style.h        |   2 +
+ core/renderer/css/css_decoder.cc              |  22 ++++
+ core/renderer/css/parser/css_string_parser.cc |   1 +
+ .../css/parser/css_string_parser_unittest.cc  |  14 +++
+ .../renderer/css/parser/css_string_scanner.cc |   5 +
+ core/renderer/css/parser/css_string_scanner.h |   2 +
+ core/renderer/css/parser/filter_handler.cc    | 100 +++++++++++++++++-
+ .../css/parser/filter_handler_unittest.cc     |  35 ++++++
+ core/renderer/dom/element.cc                  |   3 +-
+ core/renderer/dom/element.h                   |   3 +-
+ .../utils/prop_bundle_style_writer.cc         |   1 +
+ .../lynx_binary_base_css_reader.cc            |  26 +++++
+ .../lynx_binary_base_css_reader_unittest.cc   |  53 ++++++++++
+ .../css_defines/240-backdrop-filter.json      |  11 ++
+ tools/css_generator/property_index.json       |   6 +-
+ 27 files changed, 466 insertions(+), 15 deletions(-)
+ create mode 100644 tools/css_generator/css_defines/240-backdrop-filter.json
+
+diff --git a/clay/flow/layers/backdrop_filter_layer.cc b/clay/flow/layers/backdrop_filter_layer.cc
+index 09a0400..0ef2aaf 100644
+--- a/clay/flow/layers/backdrop_filter_layer.cc
++++ b/clay/flow/layers/backdrop_filter_layer.cc
+@@ -22,15 +22,25 @@ void BackdropFilterLayer::Diff(DiffContext* context, const Layer* old_layer) {
+   auto* prev = static_cast<const BackdropFilterLayer*>(old_layer);
+   if (!context->IsSubtreeDirty()) {
+     FML_DCHECK(prev);
+-    if (NotEquals(filter_, prev->filter_)) {
++    if (glass_ != prev->glass_ || NotEquals(filter_, prev->filter_)) {
+       context->MarkSubtreeDirty(context->GetOldLayerPaintRegion(old_layer));
+     }
+   }
+ 
+-  // Backdrop filter paints everywhere in cull rect
+-  skity::Rect paint_bounds = context->GetCullRect();
++  skity::Rect paint_bounds =
++      glass_.enabled() ? glass_.PaintRect() : context->GetCullRect();
+   context->AddLayerBounds(paint_bounds);
+ 
++  if (glass_.enabled()) {
++    // Changes just outside the box also affect the blurred result.
++    float pad = glass_.ReadPadding();
++    auto input = glass_.bounds.MakeOutset(pad, pad);
++    context->GetTransform().MapRect(&input, input);
++    input.Outset(2, 2);
++    input.RoundOut();
++    context->AddReadbackRegion(input);
++  }
++
+   if (filter_) {
+     context->GetTransform().MapRect(&paint_bounds, paint_bounds);
+     auto filter_target_bounds = paint_bounds;
+@@ -47,9 +57,9 @@ void BackdropFilterLayer::Diff(DiffContext* context, const Layer* old_layer) {
+ }
+ 
+ void BackdropFilterLayer::Preroll(PrerollContext* context) {
+-  Layer::AutoPrerollSaveLayerState save =
+-      Layer::AutoPrerollSaveLayerState::Create(context, true, !!filter_);
+-  if (context->compositor_state != nullptr) {
++  auto save = Layer::AutoPrerollSaveLayerState::Create(
++      context, true, !!filter_ || glass_.enabled());
++  if (!glass_.enabled() && context->compositor_state != nullptr) {
+     context->compositor_state->PushFilterToVisitedPlatformViews(
+         filter_, context->state_stack.local_cull_rect());
+   }
+@@ -58,14 +68,35 @@ void BackdropFilterLayer::Preroll(PrerollContext* context) {
+   if (filter_) {
+     context->has_cacheable_effect = true;
+   }
+-  child_paint_bounds.Join(context->state_stack.local_cull_rect());
++  child_paint_bounds.Join(glass_.enabled()
++                              ? glass_.PaintRect()
++                              : context->state_stack.local_cull_rect());
+   set_paint_bounds(child_paint_bounds);
+-  context->renderable_state_flags = kSaveLayerRenderFlags;
++  context->renderable_state_flags =
++      glass_.enabled() ? 0 : kSaveLayerRenderFlags;
+ }
+ 
+ void BackdropFilterLayer::Paint(PaintContext& context) const {
+   FML_DCHECK(needs_painting(context));
+ 
++#ifdef ENABLE_SKITY
++  if (glass_.enabled()) {
++    // Issue the destination read here, never while recording child pictures.
++    if (!context.only_draw_punch_hole && context.canvas) {
++      skity::GlassStyle style;
++      style.variant = static_cast<skity::GlassStyle::Variant>(glass_.variant);
++      style.dark = glass_.dark;
++      style.inactive = glass_.inactive;
++      style.tint = glass_.tint;
++      style.blur = glass_.blur;
++      style.refraction = glass_.refraction;
++      style.specular = glass_.specular;
++      context.canvas->DrawLiquidGlass(glass_.bounds, glass_.radius, style);
++    }
++    PaintChildren(context);
++    return;
++  }
++#endif
+   auto mutator = context.state_stack.save();
+   mutator.applyBackdropFilter(paint_bounds(), filter_, blend_mode_);
+ 
+diff --git a/clay/flow/layers/backdrop_filter_layer.h b/clay/flow/layers/backdrop_filter_layer.h
+index 58da3bf..3df409d 100644
+--- a/clay/flow/layers/backdrop_filter_layer.h
++++ b/clay/flow/layers/backdrop_filter_layer.h
+@@ -8,6 +8,7 @@
+ #ifndef CLAY_FLOW_LAYERS_BACKDROP_FILTER_LAYER_H_
+ #define CLAY_FLOW_LAYERS_BACKDROP_FILTER_LAYER_H_
+ 
++#include <algorithm>
+ #include <memory>
+ #include <string>
+ 
+@@ -15,6 +16,37 @@
+ 
+ namespace clay {
+ 
++// A negative tint disables the material. Lengths use Clay canvas units.
++struct LiquidGlass {
++  skity::Rect bounds = skity::Rect::MakeEmpty();
++  float radius = -1;
++  float blur = -1;
++  float tint = -1;
++  float refraction = 1;
++  float specular = 1;
++  int variant = 0;
++  bool dark = false;
++  bool inactive = false;
++
++  bool enabled() const { return tint >= 0; }
++  // Conservative logical bounds for the shifted drop shadow and outer rim.
++  skity::Rect PaintRect() const { return bounds.MakeOutset(56, 56); }
++  float ReadPadding() const {
++    float short_side = std::min(bounds.Width(), bounds.Height());
++    float reach = std::max(.35f * short_side,
++                           refraction * std::max(16.f, .42f * short_side));
++    float footprint =
++        std::max({12.f, blur, std::min(80.f, .175f * short_side)});
++    return std::max(56.f, reach) + 5 * footprint;
++  }
++  bool operator!=(const LiquidGlass& other) const {
++    return bounds != other.bounds || radius != other.radius ||
++           blur != other.blur || tint != other.tint || dark != other.dark ||
++           inactive != other.inactive || variant != other.variant ||
++           specular != other.specular || refraction != other.refraction;
++  }
++};
++
+ class BackdropFilterLayer : public ContainerLayer {
+  public:
+   bool SupportsDisplayScene() const override { return false; }
+@@ -22,6 +54,9 @@ class BackdropFilterLayer : public ContainerLayer {
+   BackdropFilterLayer(std::shared_ptr<const clay::ImageFilter> filter,
+                       clay::BlendMode blend_mode);
+ 
++  explicit BackdropFilterLayer(const LiquidGlass& glass)
++      : blend_mode_(BlendMode::kSrcOver), glass_(glass) {}
++
+   void Diff(DiffContext* context, const Layer* old_layer) override;
+ 
+   void Preroll(PrerollContext* context) override;
+@@ -36,6 +71,8 @@ class BackdropFilterLayer : public ContainerLayer {
+   std::shared_ptr<const clay::ImageFilter> filter_;
+   clay::BlendMode blend_mode_;
+ 
++  LiquidGlass glass_;
++
+   BASE_DISALLOW_COPY_AND_ASSIGN(BackdropFilterLayer);
+ };
+ 
+diff --git a/clay/ui/component/base_view.cc b/clay/ui/component/base_view.cc
+index b3769c6..11aca23 100644
+--- a/clay/ui/component/base_view.cc
++++ b/clay/ui/component/base_view.cc
+@@ -3211,6 +3211,27 @@ bool BaseView::HandleCommonAttribute(const char* attr,
+     pending_attribute_invalidation_ = AttributeInvalidation::kContent;
+   }
+   switch (kw) {
++#ifdef ENABLE_SKITY
++    case KeywordID::kGlassTint:
++    case KeywordID::kGlassDark:
++    case KeywordID::kGlassRadius:
++    case KeywordID::kGlassBlur: {
++      if (!render_object()) return false;
++      auto glass = render_object()->Glass();
++      if (kw == KeywordID::kGlassTint) {
++        glass.tint = std::clamp(attribute_utils::GetDouble(value, -1), -1., 1.);
++      } else if (kw == KeywordID::kGlassDark) {
++        glass.dark = attribute_utils::GetBool(value);
++      } else if (kw == KeywordID::kGlassRadius) {
++        glass.radius = std::max(-1., attribute_utils::GetDouble(value, -1));
++      } else {
++        glass.blur =
++            std::clamp(attribute_utils::GetDouble(value, -1), -1., 128.);
++      }
++      render_object()->SetLiquidGlass(glass);
++      break;
++    }
++#endif
+     case KeywordID::kIdselector:
+       id_selector_ = utils::GetCString(value);
+       break;
+diff --git a/clay/ui/component/css_property.cc b/clay/ui/component/css_property.cc
+index 077df2f..5a612b1 100644
+--- a/clay/ui/component/css_property.cc
++++ b/clay/ui/component/css_property.cc
+@@ -331,6 +331,26 @@ bool CSSProperty::SetAttribute(BaseView* view, KeywordID property_id,
+     case KeywordID::kCursor: {
+       view->SetCursor(utils::GetArray(value));
+     } break;
++#ifdef ENABLE_SKITY
++    case KeywordID::kBackdropFilter: {
++      auto* target = view->render_object();
++      if (!target) return false;
++      LiquidGlass glass;
++      if (value.IsArray()) {
++        const auto& args = utils::GetArray(value);
++        if (args.size() == 7) {
++          glass.variant = utils::GetInt(args[0]);
++          glass.tint = utils::GetDouble(args[1]);
++          glass.dark = utils::GetInt(args[2]) != 0;
++          glass.blur = utils::GetDouble(args[3]);
++          glass.refraction = utils::GetDouble(args[4]);
++          glass.specular = utils::GetDouble(args[5]);
++          glass.inactive = utils::GetInt(args[6]) != 0;
++        }
++      }
++      target->SetLiquidGlass(glass);
++    } break;
++#endif
+     case KeywordID::kFilter: {
+       if (value.IsArray()) {
+         view->SetFilter(utils::GetArray(value));
+diff --git a/clay/ui/component/keywords.in b/clay/ui/component/keywords.in
+index 7537084..4018d75 100644
+--- a/clay/ui/component/keywords.in
++++ b/clay/ui/component/keywords.in
+@@ -393,3 +393,8 @@ enable-footer-rebound
+ markdown-max-height
+ typewriter-height-transition-prefetch
+ single-page-touch
++glass-tint
++glass-dark
++glass-radius
++glass-blur
++backdrop-filter
+diff --git a/clay/ui/compositing/frame_builder.cc b/clay/ui/compositing/frame_builder.cc
+index d4bcb8d..3d8cb16 100644
+--- a/clay/ui/compositing/frame_builder.cc
++++ b/clay/ui/compositing/frame_builder.cc
+@@ -257,6 +257,11 @@ void FrameBuilder::PushPictureMask(std::shared_ptr<Picture> picture,
+   PushAndRetainLayer(layer, old_layer);
+ }
+ 
++void FrameBuilder::PushLiquidGlass(const LiquidGlass& glass,
++                                   PendingLayer* old_layer) {
++  PushAndRetainLayer(std::make_shared<BackdropFilterLayer>(glass), old_layer);
++}
++
+ void FrameBuilder::PushBackdropFilter(std::shared_ptr<ImageFilter> filter,
+                                       PendingLayer* old_layer) {
+   auto layer =
+diff --git a/clay/ui/compositing/frame_builder.h b/clay/ui/compositing/frame_builder.h
+index ceece3f..1bbca70 100644
+--- a/clay/ui/compositing/frame_builder.h
++++ b/clay/ui/compositing/frame_builder.h
+@@ -11,6 +11,7 @@
+ #include <vector>
+ 
+ #include "base/include/fml/memory/ref_ptr.h"
++#include "clay/flow/layers/backdrop_filter_layer.h"
+ #include "clay/flow/layers/layer_tree.h"
+ #include "clay/flow/raster_cache.h"
+ #include "clay/gfx/geometry/float_rounded_rect.h"
+@@ -74,6 +75,7 @@ class FrameBuilder {
+   void PushPictureMask(std::shared_ptr<Picture> picture,
+                        const FloatRect& mask_rect, BlendMode blend_mode,
+                        PendingLayer* old_layer);
++  void PushLiquidGlass(const LiquidGlass& glass, PendingLayer* old_layer);
+   void PushBackdropFilter(std::shared_ptr<ImageFilter>,
+                           PendingLayer* old_layer);
+   void PushClipRect(const FloatRect& clip_rect, int clip_behavior,
+diff --git a/clay/ui/compositing/pending_effect_layer.cc b/clay/ui/compositing/pending_effect_layer.cc
+index 029c7d9..4e13bf4 100644
+--- a/clay/ui/compositing/pending_effect_layer.cc
++++ b/clay/ui/compositing/pending_effect_layer.cc
+@@ -28,6 +28,12 @@ void PendingEffectLayer::AddToFrame(FrameBuilder* builder,
+     builder->PushImageFilter(image_filter_, this);
+     AddChildrenToFrame(builder);
+     builder->Pop();
++  } else if (glass_.enabled()) {
++    auto glass = glass_;
++    glass.bounds.Offset(offset.x(), offset.y());
++    builder->PushLiquidGlass(glass, this);
++    AddChildrenToFrame(builder);
++    builder->Pop();
+   } else if (backdrop_filter_) {
+     builder->PushBackdropFilter(backdrop_filter_, this);
+     AddChildrenToFrame(builder);
+diff --git a/clay/ui/compositing/pending_effect_layer.h b/clay/ui/compositing/pending_effect_layer.h
+index d73468b..4a1e5e6 100644
+--- a/clay/ui/compositing/pending_effect_layer.h
++++ b/clay/ui/compositing/pending_effect_layer.h
+@@ -25,6 +25,7 @@ enum class EffectType {
+   kOpacity = 0,
+   kColorFilter,
+   kImageFilter,
++  kLiquidGlass,
+   kBackdropFilter,
+   kShaderMask,
+ 
+@@ -66,6 +67,11 @@ class PendingEffectLayer : public PendingContainerLayer {
+     MarkNeedsAddToFrame();
+   }
+ 
++  void SetLiquidGlass(const LiquidGlass& glass) {
++    glass_ = glass;
++    MarkNeedsAddToFrame();
++  }
++
+   void SetBackdropFilter(std::shared_ptr<ImageFilter> backdrop_filter) {
+     backdrop_filter_ = backdrop_filter;
+     MarkNeedsAddToFrame();
+@@ -127,6 +133,7 @@ class PendingEffectLayer : public PendingContainerLayer {
+ 
+   std::shared_ptr<ColorFilter> color_filter_;
+   std::shared_ptr<ImageFilter> image_filter_;
++  LiquidGlass glass_;
+   std::shared_ptr<ImageFilter> backdrop_filter_;
+   std::optional<FloatRect> clip_rect_ = std::nullopt;
+   std::optional<FloatRoundedRect> clip_rrect_ = std::nullopt;
+diff --git a/clay/ui/painter/painting_context.cc b/clay/ui/painter/painting_context.cc
+index 261caf4..a3b54cf 100644
+--- a/clay/ui/painter/painting_context.cc
++++ b/clay/ui/painter/painting_context.cc
+@@ -38,6 +38,7 @@ struct CompositedPainter {
+     kOpacity = 2,
+     kColor = 4,
+     kBlur = 8,
++    kGlass = 32,
+     kClip = 16
+   };
+   RenderObject* child;
+@@ -65,6 +66,17 @@ struct CompositedPainter {
+       int alpha =
+           child->HasOpacity() ? static_cast<int>(child->Opacity() * 255) : 255;
+       ctx.PushOpacity(alpha, offset, Without(kOpacity));
++    } else if (effects & kGlass) {
++      auto glass = child->Glass();
++      if (glass.radius < 0) {
++        glass.radius =
++            child->HasBorder() ? child->Border().radius_x_top_left_ : 0;
++      }
++      glass.bounds = skity::Rect::MakeXYWH(offset.x(), offset.y(),
++                                           child->Width(), child->Height());
++      auto* layer = child->GetOrCreateEffectLayer(EffectType::kLiquidGlass);
++      layer->SetLiquidGlass(glass);
++      ctx.PushLayer(layer, Without(kGlass), offset);
+     } else if (effects & kContainer) {
+       if (child->IsExternalView()) {
+         auto* view = static_cast<RenderExternalView*>(child);
+@@ -101,6 +113,9 @@ PaintingContextCallback MakeCompositedPainter(RenderObject* child) {
+   if (child->HasColorFilter()) {
+     effects |= CompositedPainter::kColor;
+   }
++  if (child->Glass().enabled()) {
++    effects |= CompositedPainter::kGlass;
++  }
+   if (child->HasBlur()) {
+     effects |= CompositedPainter::kBlur;
+   }
+diff --git a/clay/ui/rendering/render_object.h b/clay/ui/rendering/render_object.h
+index 1b6918f..a978002 100644
+--- a/clay/ui/rendering/render_object.h
++++ b/clay/ui/rendering/render_object.h
+@@ -143,6 +143,13 @@ class RenderObject : public AbstractNode {
+   ClipPathType& ClipPath();
+ 
+   bool HasOpacity() const { return opacity_.has_value() && Opacity() != 1.0f; }
++  const LiquidGlass& Glass() const { return glass_; }
++  void SetLiquidGlass(const LiquidGlass& glass) {
++    if (glass_ != glass) {
++      glass_ = glass;
++      MarkNeedsPaint();
++    }
++  }
+   bool HasBlur() const { return blur_radius_ > 0.f; }
+ 
+   void AppendBrightness(float brightness);
+@@ -394,8 +401,9 @@ class RenderObject : public AbstractNode {
+   virtual bool IsRepaintBoundary() const {
+     return repaint_boundary_ || HasShadow() || HasTransform() ||
+            HasOffsetTransform() || HasPerspective() || HasOpacity() ||
+-           HasClipOrOverflowClip() || HasBlur() || HasColorFilter() ||
+-           HasClipPath() || HasBackgroundClipText() || HasMask();
++           HasClipOrOverflowClip() || glass_.enabled() || HasBlur() ||
++           HasColorFilter() || HasClipPath() || HasBackgroundClipText() ||
++           HasMask();
+   }
+   void SetShouldBuildIntoLayerTree(bool should_build_into_layer_tree) {
+     should_build_into_layer_tree_ = should_build_into_layer_tree;
+@@ -612,6 +620,7 @@ class RenderObject : public AbstractNode {
+   std::optional<float> perspective_;
+   FloatPoint transform_origin_;
+   std::optional<float> opacity_ = std::nullopt;
++  LiquidGlass glass_;
+   float blur_radius_ = 0.f;
+   std::vector<float> current_color_filter_matrix_;
+   ClipPathType clip_shape_;
+diff --git a/core/renderer/css/computed_css_style.cc b/core/renderer/css/computed_css_style.cc
+index c659080..f5728cd 100644
+--- a/core/renderer/css/computed_css_style.cc
++++ b/core/renderer/css/computed_css_style.cc
+@@ -729,6 +729,7 @@ void ComputedCSSStyle::CopyFrom(const ComputedCSSStyle& o) {
+   copy_flex_optional(filter_, o.filter_);
+   copy_flex_optional(perspective_data_, o.perspective_data_);
+   copy_flex_optional(cursor_, o.cursor_);
++  copy_flex_optional(backdrop_filter_, o.backdrop_filter_);
+   copy_flex_optional(clip_path_, o.clip_path_);
+   offset_path_ = o.offset_path_;
+   z_index_ = o.z_index_;
+@@ -815,6 +816,7 @@ void ComputedCSSStyle::Reset() {
+   filter_.reset();
+   perspective_data_.reset();
+   cursor_.reset();
++  backdrop_filter_.reset();
+   clip_path_.reset();
+   offset_path_ = nullptr;
+ 
+@@ -4617,6 +4619,23 @@ lepus_value ComputedCSSStyle::BorderBottomLeftRadiusToLepus() {
+   }
+ }
+ 
++bool ComputedCSSStyle::SetBackdropFilter(const tasm::CSSValue& value,
++                                         const bool reset) {
++  if (reset) {
++    bool changed = backdrop_filter_.has_value();
++    backdrop_filter_.reset();
++    return changed;
++  }
++  if (backdrop_filter_ && *backdrop_filter_ == value.GetValue()) return false;
++  CSSStyleUtils::PrepareOptional(backdrop_filter_);
++  backdrop_filter_ = value.GetValue();
++  return true;
++}
++
++lepus_value ComputedCSSStyle::BackdropFilterToLepus() {
++  return backdrop_filter_ ? *backdrop_filter_ : lepus_value();
++}
++
+ bool ComputedCSSStyle::SetCursor(const tasm::CSSValue& value,
+                                  const bool reset) {
+   auto old_value = cursor_;
+diff --git a/core/renderer/css/computed_css_style.h b/core/renderer/css/computed_css_style.h
+index abe4d99..5cf0af7 100644
+--- a/core/renderer/css/computed_css_style.h
++++ b/core/renderer/css/computed_css_style.h
+@@ -637,6 +637,7 @@ class ComputedCSSStyle {
+   base::flex_optional<PerspectiveData> perspective_data_;
+   // [type, [url, x, y], type, keyword ]
+   base::flex_optional<lepus_value> cursor_;
++  base::flex_optional<lepus_value> backdrop_filter_;
+   base::flex_optional<BasicShapeData> clip_path_;
+   // offset-path array [type, args..]
+   fml::RefPtr<lepus::CArray> offset_path_{nullptr};
+@@ -729,6 +730,7 @@ class ComputedCSSStyle {
+   V(MaskRepeat)                          \
+   V(MaskComposite)                       \
+   V(Filter)                              \
++  V(BackdropFilter)                      \
+   V(BorderLeftColor)                     \
+   V(BorderRightColor)                    \
+   V(BorderTopColor)                      \
+diff --git a/core/renderer/css/css_decoder.cc b/core/renderer/css/css_decoder.cc
+index f708536..d362efb 100644
+--- a/core/renderer/css/css_decoder.cc
++++ b/core/renderer/css/css_decoder.cc
+@@ -1606,6 +1606,28 @@ std::string CSSDecoder::CSSValueArrayToString(
+       return ToTextDecorationProperty(value);
+     case kPropertyIDFilter:
+       return ToFilterProperty(value);
++    case kPropertyIDBackdropFilter: {
++      auto args = value.GetArray();
++      if (args->size() == 0) return "none";
++      if (args->size() != 7) return "";
++      constexpr const char *presets[] = {"regular", "clear",   "sidebar",
++                                         "menu",    "popover", "dock"};
++      auto preset = args->get(0).Number();
++      if (!(preset >= 0 && preset < 6)) return "";
++      std::string result = "glass(";
++      result += presets[static_cast<size_t>(preset)];
++      result += ", tint(" + NumberToString(args->get(1).Number() * 100) + "%)";
++      if (args->get(2).Number()) result += ", appearance(dark)";
++      if (args->get(3).Number() >= 0) {
++        result += ", blur(" + NumberToString(args->get(3).Number()) + "px)";
++      }
++      result +=
++          ", refraction(" + NumberToString(args->get(4).Number() * 100) + "%)";
++      result +=
++          ", specular(" + NumberToString(args->get(5).Number() * 100) + "%)";
++      if (args->get(6).Number()) result += ", state(inactive)";
++      return result + ")";
++    }
+     case kPropertyIDGridTemplateColumns:
+     case kPropertyIDGridTemplateRows:
+     case kPropertyIDGridAutoColumns:
+diff --git a/core/renderer/css/parser/css_string_parser.cc b/core/renderer/css/parser/css_string_parser.cc
+index 21d8c03..0400912 100644
+--- a/core/renderer/css/parser/css_string_parser.cc
++++ b/core/renderer/css/parser/css_string_parser.cc
+@@ -3162,6 +3162,7 @@ bool CSSStringParser::ParseVarReference(VarReference &ref) {
+ }
+ 
+ CSSValue CSSStringParser::ParseVariable() {
++  scanner_.ScanVariableReferences();
+   Advance();
+ 
+   if (scanner_.Length() == 0) {
+diff --git a/core/renderer/css/parser/css_string_parser_unittest.cc b/core/renderer/css/parser/css_string_parser_unittest.cc
+index 3b52a5e..bc49dc2 100644
+--- a/core/renderer/css/parser/css_string_parser_unittest.cc
++++ b/core/renderer/css/parser/css_string_parser_unittest.cc
+@@ -963,6 +963,20 @@ TEST(CSSStringParser, valid_saturate_value) {
+   }
+ }
+ 
++TEST(CSSStringParser, VariablesInsideFilterFunctions) {
++  CSSParserConfigs configs;
++  std::string raw = "glass(tint(var(--t)),blur(var(--r, 8px)))";
++  CSSStringParser parser{raw.c_str(), static_cast<uint32_t>(raw.size()),
++                         configs};
++  auto result = parser.ParseVariable();
++  ASSERT_TRUE(result.IsVariable());
++  auto& refs = result.optionals_.Get<CSSValue::VarReferenceField>();
++  ASSERT_EQ(refs.size(), 2u);
++  EXPECT_EQ(refs[0].Name(raw), "--t");
++  EXPECT_EQ(refs[1].Name(raw), "--r");
++  EXPECT_EQ(refs[1].start, raw.find("var(--r"));
++}
++
+ TEST(CSSStringParser, parse_variable_positions) {
+   CSSParserConfigs configs;
+   // single var without fallback
+diff --git a/core/renderer/css/parser/css_string_scanner.cc b/core/renderer/css/parser/css_string_scanner.cc
+index 52af4b9..3104f36 100644
+--- a/core/renderer/css/parser/css_string_scanner.cc
++++ b/core/renderer/css/parser/css_string_scanner.cc
+@@ -258,6 +258,11 @@ Token Scanner::IdentLikeToken() {
+   ToLower(content_ + start_, len, s);
+   auto* it = GetTokenValue(s, len);
+   if (it != nullptr /* got token keywords */) {
++    // A normal scan folds e.g. blur(...) into a single token. When looking
++    // for var() references, visit the arguments of all enclosing functions.
++    if (scan_variables_ && it->type != TokenType::VAR) {
++      return MakeToken(TokenType::IDENTIFIER);
++    }
+     if (it->type == TokenType::LINE_RANGE ||
+         (TokenType::CALC <= it->type && it->type <= TokenType::VAR)) {
+       // maybe function
+diff --git a/core/renderer/css/parser/css_string_scanner.h b/core/renderer/css/parser/css_string_scanner.h
+index 91bafe1..bb4a461 100644
+--- a/core/renderer/css/parser/css_string_scanner.h
++++ b/core/renderer/css/parser/css_string_scanner.h
+@@ -64,6 +64,7 @@ class Scanner final {
+   const char* content() const { return content_; }
+   size_t Length() const { return content_length_; }
+   bool HasMetVarToken() const { return met_var_; }
++  void ScanVariableReferences() { scan_variables_ = true; }
+ 
+  private:
+   static bool IsWhitespace(char c);
+@@ -82,6 +83,7 @@ class Scanner final {
+   uint32_t start_{0};
+   uint32_t current_{0};
+   bool met_var_{false};
++  bool scan_variables_{false};
+ };
+ 
+ }  // namespace tasm
+diff --git a/core/renderer/css/parser/filter_handler.cc b/core/renderer/css/parser/filter_handler.cc
+index 331acbf..19e4a16 100644
+--- a/core/renderer/css/parser/filter_handler.cc
++++ b/core/renderer/css/parser/filter_handler.cc
+@@ -4,10 +4,13 @@
+ 
+ #include "core/renderer/css/parser/filter_handler.h"
+ 
++#include <cmath>
+ #include <utility>
+ 
+ #include "base/include/value/array.h"
+ #include "base/include/value/base_string.h"
++#include "core/renderer/css/ng/parser/css_parser_token_range.h"
++#include "core/renderer/css/ng/parser/css_tokenizer.h"
+ #include "core/renderer/css/parser/css_string_parser.h"
+ #include "core/renderer/css/unit_handler.h"
+ 
+@@ -15,13 +18,103 @@ namespace lynx {
+ namespace tasm {
+ namespace FilterHandler {
+ 
++// Native representation consumed by Clay: recipe, diffusion, appearance,
++// blur override, ray and highlight multipliers, window state. An empty
++// array means none. Keep the regular filter grammar independent.
++static CSSValue ParseBackdrop(const std::string& text) {
++  using namespace lynx::css;
++  CSSTokenizer tokenizer(text);
++  auto tokens = tokenizer.TokenizeToEOF();
++  CSSParserTokenRange input(tokens);
++  input.ConsumeWhitespace();
++  const auto& name = input.ConsumeIncludingWhitespace();
++  auto data = lepus::CArray::Create();
++  if (name.GetType() == kIdentToken && name.Value() == u"none" &&
++      input.AtEnd()) {
++    return CSSValue(std::move(data));
++  }
++  if (name.GetType() != kFunctionToken || name.Value() != u"glass") return {};
++  double values[] = {0, .5, 0, -1, 1, 1, 0};
++  unsigned seen = 0;
++  if (input.Peek().GetType() != kRightParenthesisToken) {
++    for (;;) {
++      const auto& option = input.ConsumeIncludingWhitespace();
++      int slot = 0;
++      if (option.GetType() == kIdentToken && !seen) {
++        const auto& preset = option.Value();
++        if (preset == u"regular")
++          values[0] = 0;
++        else if (preset == u"clear")
++          values[0] = 1;
++        else if (preset == u"sidebar")
++          values[0] = 2;
++        else if (preset == u"menu")
++          values[0] = 3;
++        else if (preset == u"popover")
++          values[0] = 4;
++        else if (preset == u"dock")
++          values[0] = 5;
++        else
++          return {};
++      } else if (option.GetType() == kFunctionToken) {
++        const auto& key = option.Value();
++        const auto& arg = input.ConsumeIncludingWhitespace();
++        if (key == u"appearance" || key == u"state") {
++          if (arg.GetType() != kIdentToken) return {};
++          slot = key == u"appearance" ? 2 : 6;
++          if (arg.Value() == (slot == 2 ? u"dark" : u"inactive"))
++            values[slot] = 1;
++          else if (arg.Value() != (slot == 2 ? u"light" : u"active"))
++            return {};
++        } else if (key == u"blur") {
++          slot = 3;
++          if (!(arg.GetType() == kDimensionToken && arg.Value() == u"px") &&
++              !(arg.GetType() == kNumberToken && arg.NumericValue() == 0))
++            return {};
++          values[slot] = arg.NumericValue();
++          if (values[slot] > 128) return {};
++        } else {
++          if (arg.GetType() != kPercentageToken) return {};
++          if (key == u"tint")
++            slot = 1;
++          else if (key == u"refraction")
++            slot = 4;
++          else if (key == u"specular")
++            slot = 5;
++          else
++            return {};
++          values[slot] = arg.NumericValue() / 100;
++          if (values[slot] > (slot == 1 ? 1 : 3)) return {};
++        }
++        if (!std::isfinite(values[slot]) || values[slot] < 0 ||
++            input.ConsumeIncludingWhitespace().GetType() !=
++                kRightParenthesisToken)
++          return {};
++      } else {
++        return {};
++      }
++      if (seen & (1u << slot)) return {};
++      seen |= 1u << slot;
++      if (input.Peek().GetType() != kCommaToken) break;
++      input.ConsumeIncludingWhitespace();
++    }
++  }
++  if (input.ConsumeIncludingWhitespace().GetType() != kRightParenthesisToken ||
++      !input.AtEnd())
++    return {};
++  for (double v : values) data->emplace_back(v);
++  return CSSValue(std::move(data));
++}
++
+ HANDLER_IMPL() {
+   CSS_HANDLER_FAIL_IF_NOT(input.IsString(), configs.enable_css_strict_mode,
+                           TYPE_MUST_BE, CSSProperty::GetPropertyNameCStr(key),
+                           STRING_TYPE)
+ 
+   CSSStringParser parser = CSSStringParser::FromLepusString(input, configs);
+-  CSSValue filter_value = parser.ParseFilter();
++  CSSValue filter_value = key == kPropertyIDBackdropFilter
++                              ? ParseBackdrop(input.StdString())
++                              : parser.ParseFilter();
+   if (filter_value.IsEmpty()) {
+     return false;
+   }
+@@ -29,7 +122,10 @@ HANDLER_IMPL() {
+   return true;
+ }
+ 
+-HANDLER_REGISTER_IMPL() { array[kPropertyIDFilter] = &Handle; }
++HANDLER_REGISTER_IMPL() {
++  array[kPropertyIDFilter] = &Handle;
++  array[kPropertyIDBackdropFilter] = &Handle;
++}
+ 
+ }  // namespace FilterHandler
+ }  // namespace tasm
+diff --git a/core/renderer/css/parser/filter_handler_unittest.cc b/core/renderer/css/parser/filter_handler_unittest.cc
+index 5943912..6342d93 100644
+--- a/core/renderer/css/parser/filter_handler_unittest.cc
++++ b/core/renderer/css/parser/filter_handler_unittest.cc
+@@ -12,6 +12,41 @@
+ namespace lynx {
+ namespace tasm {
+ namespace test {
++TEST(FilterHandler, BackdropGlass) {
++  StyleMap output;
++  CSSParserConfigs configs;
++  const auto id = kPropertyIDBackdropFilter;
++  auto parse = [&](const char* text) {
++    output.clear();
++    return UnitHandler::Process(id, lepus::Value(text), output, configs);
++  };
++  ASSERT_TRUE(parse("none"));
++  EXPECT_EQ(output[id].GetArray()->size(), 0u);
++  ASSERT_TRUE(parse("glass()"));
++  auto defaults = output[id].GetArray().strongify();
++  ASSERT_EQ(defaults->size(), 7u);
++  EXPECT_EQ(defaults->get(1).Number(), .5);
++  EXPECT_EQ(defaults->get(3).Number(), -1);
++  ASSERT_TRUE(
++      parse("glass(dock, appearance(dark), state(inactive), "
++            "tint(37.5%), refraction(120%), specular(80%), blur(16px))"));
++  auto args = output[id].GetArray().strongify();
++  const double expected[] = {5, .375, 1, 16, 1.2, .8, 1};
++  ASSERT_EQ(args->size(), 7u);
++  for (unsigned i = 0; i < 7; ++i) {
++    EXPECT_DOUBLE_EQ(args->get(i).Number(), expected[i]);
++  }
++  for (auto invalid :
++       {"glass", "glass(fake)", "glass(clear,)", "glass(blur(1))",
++        "glass(blur(-1px))", "glass(blur(129px))", "glass(tint(1))",
++        "glass(tint(101%))", "glass(tint(1%), tint(2%))",
++        "glass(clear, regular)", "glass(refraction(301%))",
++        "glass(appearance(auto))", "glass(blur(0)", "glass() none"}) {
++    EXPECT_FALSE(parse(invalid)) << invalid;
++    EXPECT_TRUE(output.empty());
++  }
++}
++
+ TEST(FilterHandler, Handler) {
+   auto id = CSSPropertyID::kPropertyIDFilter;
+   StyleMap output;
+diff --git a/core/renderer/dom/element.cc b/core/renderer/dom/element.cc
+index 8efe419..3063f09 100644
+--- a/core/renderer/dom/element.cc
++++ b/core/renderer/dom/element.cc
+@@ -2230,7 +2230,8 @@ void Element::CheckHasNonFlattenCSSProps(CSSPropertyID id) {
+        id == CSSPropertyID::kPropertyIDOffsetPath ||
+        id == CSSPropertyID::kPropertyIDOffsetRotate ||
+        id == CSSPropertyID::kPropertyIDPerspective);
+-  if (id == CSSPropertyID::kPropertyIDFilter || id == kPropertyIDVisibility ||
++  if (id == kPropertyIDBackdropFilter ||
++      id == CSSPropertyID::kPropertyIDFilter || id == kPropertyIDVisibility ||
+       id == kPropertyIDClipPath ||
+       (id == CSSPropertyID::kPropertyIDBoxShadow &&
+        !EnableFragmentLayerRender()) ||
+diff --git a/core/renderer/dom/element.h b/core/renderer/dom/element.h
+index 6038b5f..79481f5 100644
+--- a/core/renderer/dom/element.h
++++ b/core/renderer/dom/element.h
+@@ -1388,7 +1388,8 @@ class Element : public lepus::RefCounted,
+   static bool IsSubtreeProperty(CSSPropertyID css_id) {
+     // Fragment visibility changes must rebuild content to hide or restore it.
+     return css_id == kPropertyIDOpacity || css_id == kPropertyIDTransform ||
+-           css_id == kPropertyIDFilter || css_id == kPropertyIDClipPath;
++           css_id == kPropertyIDFilter || css_id == kPropertyIDBackdropFilter ||
++           css_id == kPropertyIDClipPath;
+   }
+ 
+   // This method should be overridden by the subclass to establish whether the
+diff --git a/core/renderer/utils/prop_bundle_style_writer.cc b/core/renderer/utils/prop_bundle_style_writer.cc
+index 6d9249f..61bbfa2 100644
+--- a/core/renderer/utils/prop_bundle_style_writer.cc
++++ b/core/renderer/utils/prop_bundle_style_writer.cc
+@@ -79,6 +79,7 @@ void PropBundleStyleWriter::PushStyleToBundle(
+   V(MaskPosition)                        \
+   V(MaskComposite)                       \
+   V(Filter)                              \
++  V(BackdropFilter)                      \
+   V(Transform)                           \
+   V(TransformOrigin)                     \
+   V(Animation)                           \
+diff --git a/core/template_bundle/template_codec/binary_decoder/lynx_binary_base_css_reader.cc b/core/template_bundle/template_codec/binary_decoder/lynx_binary_base_css_reader.cc
+index 9d90178..d29d969 100644
+--- a/core/template_bundle/template_codec/binary_decoder/lynx_binary_base_css_reader.cc
++++ b/core/template_bundle/template_codec/binary_decoder/lynx_binary_base_css_reader.cc
+@@ -18,6 +18,7 @@
+ #include "core/renderer/css/ng/selector/lynx_css_selector_list.h"
+ #include "core/renderer/css/ng/supports/supports_condition.h"
+ #include "core/renderer/css/parser/css_parser_configs.h"
++#include "core/renderer/css/parser/css_string_parser.h"
+ #include "core/runtime/lepus/base_binary_reader.h"
+ #include "core/template_bundle/template_codec/binary_decoder/binary_decoder_trace_event_def.h"
+ #include "core/template_bundle/template_codec/binary_decoder/section_range_utils.h"
+@@ -600,6 +601,31 @@ bool LynxBinaryBaseCSSReader::DecodeCSSParseToken(CSSParseToken* token) {
+   if (enable_css_variable_) {
+     DCHECK(token->style_variables().empty());
+     ERROR_UNLESS(DecodeCSSStyleVariables(token->style_variables()));
++    // Stock encoders drop unknown property IDs. Restore the declaration
++    // once, before selector matching, so it never becomes inheritable.
++    auto& vars = token->style_variables();
++    auto restore = [&](const char* key, StyleMap& parsed, RawStyleMap& raw) {
++      auto it = vars.find(key);
++      if (it == vars.end()) return;
++      const auto& text = it->second;
++      const auto& configs = token->GetCSSParserConfigs();
++      CSSStringParser parser(text.c_str(), static_cast<uint32_t>(text.length()),
++                             configs);
++      auto value = parser.ParseVariable();
++      if (enable_css_parser_ || enable_pre_process_attributes_) {
++        UnitHandler::ProcessCSSValue(kPropertyIDBackdropFilter, value, parsed,
++                                     configs);
++      } else {
++        raw.insert_or_assign(kPropertyIDBackdropFilter, std::move(value));
++      }
++      vars.erase(it);
++    };
++    if (!vars.empty()) {
++      restore("--lynx-backdrop-filter", token->attributes(),
++              token->raw_attributes());
++      restore("--lynx-backdrop-filter-important", token->important_attributes(),
++              token->raw_important_attributes());
++    }
+   }
+ 
+   if (!compile_options_.enable_css_selector_) {
+diff --git a/core/template_bundle/template_codec/binary_decoder/lynx_binary_base_css_reader_unittest.cc b/core/template_bundle/template_codec/binary_decoder/lynx_binary_base_css_reader_unittest.cc
+index 1abd299..d65e2a6 100644
+--- a/core/template_bundle/template_codec/binary_decoder/lynx_binary_base_css_reader_unittest.cc
++++ b/core/template_bundle/template_codec/binary_decoder/lynx_binary_base_css_reader_unittest.cc
+@@ -12,6 +12,7 @@
+ #include <vector>
+ 
+ #include "core/base/json/json_util.h"
++#include "core/renderer/css/css_decoder.h"
+ #include "core/renderer/css/css_fragment_decorator.h"
+ #include "core/renderer/css/css_variable_handler.h"
+ #include "core/renderer/css/style_sheet_scope.h"
+@@ -54,8 +55,60 @@ class CSSFragmentBinaryReader : public LynxBinaryBaseCSSReader {
+   }
+ 
+   using LynxBinaryBaseCSSReader::DecodeCSSFragment;
++
++  void ConfigureVariables(bool preprocess) {
++    enable_css_variable_ = EnableCssVariable(compile_options_);
++    enable_css_parser_ = EnableCssParser(compile_options_);
++    enable_pre_process_attributes_ = preprocess;
++  }
+ };
+ 
++TEST(CSSFragmentBinaryReaderTest, PromotesGlassBeforeVariableInheritance) {
++  CompileOptions options;
++  options.target_sdk_version_ = "4.0";
++  options.enable_css_selector_ = true;
++  options.enable_css_rule_ = true;
++  options.enable_css_variable_ = true;
++  for (bool parsed : {false, true}) {
++    options.enable_css_parser_ = parsed;
++    auto rules = base::strToJson(R"json([
++      {"type":"StyleRule","selectorText":{"value":"view","loc":{"line":1,"column":1}},
++       "style":[],"variables":{"--focus":"8px",
++         "--lynx-backdrop-filter":"glass(clear, blur(var(--focus)))",
++         "--lynx-backdrop-filter-important":"glass(menu, tint(25%))"}}
++    ])json");
++    CSSParser parser(options);
++    auto fragment = parser.ParseExternalFragment(rules, "glass.ttss");
++    ASSERT_NE(fragment, nullptr);
++    CSSFragmentBinaryWriter writer(options);
++    auto bytes = writer.EncodeCSSFragmentToVector(fragment.get());
++    for (bool preprocess : {false, true}) {
++      CSSFragmentBinaryReader reader(bytes, options);
++      reader.ConfigureVariables(preprocess);
++      SharedCSSFragment decoded;
++      ASSERT_TRUE(reader.DecodeCSSFragment(&decoded, bytes.size()));
++      MockAttributeHolder view("view");
++      const auto matched =
++          StyleResolver::GetCSSMatchedRule(&view, &decoded, nullptr, nullptr);
++      ASSERT_EQ(matched.size(), 1u);
++      auto token = matched.back().Data()->Rule()->Token();
++      const auto& variables = token->GetStyleVariables();
++      ASSERT_EQ(variables.size(), 1u);
++      EXPECT_NE(variables.find("--focus"), variables.end());
++      const auto id = kPropertyIDBackdropFilter;
++      const auto& normal = token->GetAttributes();
++      auto value = normal.find(id);
++      ASSERT_NE(value, normal.end());
++      EXPECT_TRUE(value->second.IsVariable());
++      const auto& important = token->GetImportantAttributes();
++      auto override_value = important.find(id);
++      ASSERT_NE(override_value, important.end());
++      EXPECT_EQ(CSSDecoder::CSSValueToString(id, override_value->second),
++                "glass(menu, tint(25%), refraction(100%), specular(100%))");
++    }
++  }
++}
++
+ class NestedTouchPseudoDecodeTest : public ::testing::TestWithParam<bool> {};
+ 
+ TEST_P(NestedTouchPseudoDecodeTest, MarksTouchPseudoFromNotSelector) {
+diff --git a/tools/css_generator/css_defines/240-backdrop-filter.json b/tools/css_generator/css_defines/240-backdrop-filter.json
+new file mode 100644
+index 0000000..d7d0cc8
+--- /dev/null
++++ b/tools/css_generator/css_defines/240-backdrop-filter.json
+@@ -0,0 +1,11 @@
++{
++  "name": "backdrop-filter",
++  "id": 240,
++  "type": "complex",
++  "default_value": "none",
++  "version": "4.0",
++  "author": "Lynxtron",
++  "consumption_status": "skip",
++  "desc": "Composite a glass material behind the element on Skity desktop targets.",
++  "is_shorthand": false
++}
+diff --git a/tools/css_generator/property_index.json b/tools/css_generator/property_index.json
+index 5abdf0c..bf226ad 100644
+--- a/tools/css_generator/property_index.json
++++ b/tools/css_generator/property_index.json
+@@ -1,6 +1,6 @@
+ [
+     {
+-        "count": 239
++        "count": 240
+     },
+     {
+         "id": 1,
+@@ -957,5 +957,9 @@
+     {
+         "id": 239,
+         "name": "text-spacing-trim"
++    },
++    {
++        "id": 240,
++        "name": "backdrop-filter"
+     }
+ ]
+\ No newline at end of file
