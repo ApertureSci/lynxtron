@@ -10,8 +10,9 @@ system = platform.system().lower()
 deps = {
     '../lynx': {
         'type': 'solution',
-        'url': 'https://github.com/lynx-family/lynx.git',
-        'commit': '81aff4d27f9bfedf6ee958827f6bd685000fb960',
+        # GTK4 renderer and Clay lifecycle fixes on top of upstream 81aff4d2.
+        'url': 'https://github.com/ApertureSci/lynx.git',
+        'commit': '7e205f362da417072cbf870569ceb7f5d63bf785',
         "deps_file": "dependencies/DEPS.lynxtron",
         "ignore_in_git": True,
     },

@@ -5,23 +5,13 @@
 #ifndef LYNXTRON_SHELL_API_LYNX_VIEW_WINDOWLESS_RENDERER_H_
 #define LYNXTRON_SHELL_API_LYNX_VIEW_WINDOWLESS_RENDERER_H_
 
-#include <memory>
-
 #include "build/build_config.h"
-
-namespace lynx {
-namespace pub {
-class LynxWindowlessRenderer;
-}  // namespace pub
-}  // namespace lynx
 
 namespace lynxtron {
 
 #if BUILDFLAG(IS_LINUX)
 void InitializeWindowlessGlobalUITaskRunner();
 #endif
-
-std::shared_ptr<lynx::pub::LynxWindowlessRenderer> CreateWindowlessRenderer();
 
 }  // namespace lynxtron
 

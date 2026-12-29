@@ -7,9 +7,9 @@
 #include "shell/app/library_main.h"
 
 int main(int argc, char* argv[]) {
-  // Set the native EGL platform before ANGLE initializes.
-  setenv("EGL_PLATFORM", "surfaceless", 0);
+  // Leave EGL platform selection to GDK when a display is available.
   if (!getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY")) {
+    setenv("EGL_PLATFORM", "surfaceless", 0);
     setenv("LIBGL_ALWAYS_SOFTWARE", "1", 0);
     setenv("GALLIUM_DRIVER", "llvmpipe", 0);
   }

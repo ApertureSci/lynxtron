@@ -11,10 +11,11 @@ namespace lynxtron {
 std::unique_ptr<WindowlessManager> CreateExportWindowlessManager();
 
 std::unique_ptr<WindowlessManager> WindowlessManager::CreateWindowlessManager(
-    WindowlessMode mode) {
+    WindowlessMode mode,
+    PaintCallback paint) {
   switch (mode) {
     case WindowlessMode::kNormal:
-      return std::make_unique<DefaultWindowlessManager>();
+      return std::make_unique<DefaultWindowlessManager>(std::move(paint));
     case WindowlessMode::kExport:
       return CreateExportWindowlessManager();
   }

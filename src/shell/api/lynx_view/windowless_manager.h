@@ -5,10 +5,13 @@
 #ifndef LYNXTRON_SHELL_API_LYNX_VIEW_WINDOWLESS_MANAGER_H_
 #define LYNXTRON_SHELL_API_LYNX_VIEW_WINDOWLESS_MANAGER_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "base/functional/callback.h"
 
@@ -36,6 +39,11 @@ enum class WindowlessMode { kNormal, kExport };
 
 class WindowlessManager {
  public:
+  using PaintCallback =
+      base::RepeatingCallback<void(const std::vector<uint8_t>& pixels,
+                                   size_t stride,
+                                   size_t height,
+                                   bool bgra)>;
   using ExportCompletionCallback =
       base::RepeatingCallback<void(const std::string& output_path,
                                    const std::string& error)>;
@@ -45,7 +53,8 @@ class WindowlessManager {
       const = 0;
 
   static std::unique_ptr<WindowlessManager> CreateWindowlessManager(
-      WindowlessMode mode);
+      WindowlessMode mode,
+      PaintCallback paint = {});
 
   virtual std::shared_ptr<lynx::pub::LynxVSyncMonitor> vsync_monitor() const {
     return nullptr;

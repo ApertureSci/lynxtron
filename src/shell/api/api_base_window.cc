@@ -16,6 +16,9 @@
 #include "base/task/single_thread_task_runner.h"
 #include "gin/dictionary.h"
 #include "shell/api/api_native_image.h"
+#if defined(LYNXTRON_USE_GTK)
+#include "shell/api/linux/gtk/native_window_gtk.h"
+#endif
 #include "shell/app/javascript_environment.h"
 #include "shell/common/color_parser.h"
 #include "shell/common/gin_converters/callback_converter.h"
@@ -913,6 +916,12 @@ void BaseWindow::RemoveFromParentChildWindows() {
 
 // static
 gin_helper::WrappableBase* BaseWindow::New(gin_helper::Arguments* args) {
+#if defined(LYNXTRON_USE_GTK)
+  if (!EnsureGtkDisplay()) {
+    args->ThrowError("GTK could not open a Wayland or X11 display");
+    return nullptr;
+  }
+#endif
   gin_helper::Dictionary options =
       gin::Dictionary::CreateEmpty(args->isolate());
   args->GetNext(&options);

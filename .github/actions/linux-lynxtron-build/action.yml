@@ -10,6 +10,10 @@ inputs:
     description: Whether to enable the inspector (true/false).
     required: false
     default: 'false'
+  enable-gtk:
+    description: Build GTK4 native windows alongside headless rendering.
+    required: false
+    default: 'false'
   gn-args:
     description: Extra GN args passed to lynxtron_tools/gn/gn.py.
     required: false
@@ -67,6 +71,9 @@ runs:
         GN_EXTRA_ARGS=()
         if [ "${{ inputs.enable-inspector }}" = "true" ]; then
           GN_EXTRA_ARGS+=(--enable-inspector)
+        fi
+        if [ "${{ inputs.enable-gtk }}" = "true" ]; then
+          GN_EXTRA_ARGS+=(--linux-gtk)
         fi
         if [ -n "${{ inputs.gn-args }}" ]; then
           GN_EXTRA_ARGS+=(--gn-args="${{ inputs.gn-args }}")

@@ -53,9 +53,9 @@ export interface LynxWindowConstructorOptions {
    * Whether to create the Lynx view with a windowless renderer instead of a
    * native parent window. Default is `false`. Supported since `0.0.4`.
    *
-   * On Linux, Lynxtron only supports headless mode. You must set
-   * `windowless: true` when creating a `LynxWindow`; normal windowed mode is not
-   * supported.
+   * On Linux, builds made with `--linux-gtk` open a native GTK4 window on
+   * Wayland or X11 by default. Set `windowless: true` for a display-free view
+   * or when using a headless-only Linux runtime.
    *
    * On macOS and Windows, this option can be used to dynamically choose between
    * headless mode and windowed mode.
@@ -65,7 +65,9 @@ export interface LynxWindowConstructorOptions {
   windowless_mode?: 'normal' | 'export';
   /**
    * Whether to render this window's Lynx content on the CPU. Default is `false`.
-   * Not supported when `windowless` is `true`.
+   * On Linux in normal windowless mode, emits software frames via `paint`.
+   * GTK windows display software frames directly when requested or when
+   * creating a shared GL context fails.
    */
   softwareRendering?: boolean;
   /**
@@ -109,28 +111,26 @@ export interface LynxWindowConstructorOptions {
    */
   resizable?: boolean;
   /**
-   * Whether window is movable. This is not implemented on Linux. Default is `true`.
+   * Whether the window is movable. Linux window placement is controlled by
+   * the compositor. Default is `true`.
    */
   movable?: boolean;
   /**
-   * Whether window is minimizable. This is not implemented on Linux. Default is
-   * `true`.
+   * Whether the window can request minimization. Default is `true`.
    */
   minimizable?: boolean;
   /**
-   * Whether window is maximizable. This is not implemented on Linux. Default is
-   * `true`.
+   * Whether the window can request maximization. Default is `true`.
    */
   maximizable?: boolean;
   /**
-   * Whether window is closable. This is not implemented on Linux. Default is `true`.
+   * Whether the window is closable. Default is `true`.
    */
   closable?: boolean;
   /**
    * Whether the window can be focused. Default is `true`. On Windows setting
-   * `focusable: false` also implies setting `skipTaskbar: true`. On Linux setting
-   * `focusable: false` makes the window stop interacting with wm, so the window will
-   * always stay on top in all workspaces.
+   * `focusable: false` also implies setting `skipTaskbar: true`. On GTK it
+   * disables keyboard focus for the window's content.
    */
   focusable?: boolean;
   /**
@@ -347,6 +347,16 @@ export declare class LynxWindow extends BaseWindow {
   constructor(options?: LynxWindowConstructorOptions);
   on(event: '-lynx-invoke', listener: LynxBridgeInvokeListener): this;
   on(event: '-lynx-message', listener: LynxBridgeMessageListener): this;
+  /** Linux windowless software rendering. Top-down, premultiplied pixels. */
+  on(
+    event: 'paint',
+    listener: (frame: {
+      pixels: Buffer;
+      stride: number;
+      height: number;
+      format: 'rgba' | 'bgra';
+    }) => void
+  ): this;
   /**
    * Emitted once for an accepted explicit export, after it succeeds or fails.
    */
@@ -476,6 +486,15 @@ export declare class LynxWindow extends BaseWindow {
    * `(...args) => { }`
    */
   sendGlobalEvent(eventName: string, ...args: any[]): boolean;
+
+  /** Hit-test a single touch or mouse wheel in physical pixels on a Linux
+   * windowless software view. Returns false if unsupported or unavailable. */
+  sendPointerEvent(
+    input: { x: number; y: number } & (
+      | { type: 'down' | 'move' | 'up' | 'cancel' }
+      | { type: 'wheel'; deltaX: number; deltaY: number }
+    )
+  ): boolean;
 
   /**
    * Ask Lynx to dispatch a synthetic event (for example, `tap`) to the node

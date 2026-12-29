@@ -133,6 +133,8 @@ def main():
   parser.add_argument('archive')
   parser.add_argument('runtime_deps')
   parser.add_argument('depfile', nargs='?')
+  parser.add_argument('--system-vulkan', action='store_true',
+                      help='Use the system Vulkan loader for GTK and ANGLE.')
   args = parser.parse_args()
 
   paths = set(runtime_paths(args.runtime_deps))
@@ -141,6 +143,10 @@ def main():
     return
 
   entries = collect_files(paths)
+  if args.system_vulkan:
+    # ANGLE adds its headless loader to runtime_deps even for GTK builds.
+    # Keep the SwiftShader ICD but never shadow the desktop loader.
+    entries.difference_update({'libvulkan.so', 'libvulkan.so.1'})
   if args.depfile:
     with action_helpers.atomic_output(args.archive) as output:
       write_archive(output, entries, include_directories=True)

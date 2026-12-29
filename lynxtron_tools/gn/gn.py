@@ -102,6 +102,8 @@ def parse_args(args):
   parser.add_argument('--is-debug', dest='is_debug', action='store_true', default=False)
   parser.add_argument('--mac-cpu', type=str, choices=['x64', 'arm64'], default='arm64')
   parser.add_argument('--linux-cpu', type=str, choices=['x64', 'arm64'], default='x64')
+  parser.add_argument('--linux-gtk', action='store_true',
+                      help='Enable native GTK4 windows alongside Linux headless rendering')
   parser.add_argument('--windows-cpu', type=str, choices=['x64', 'arm64', 'x86'], default = 'x86')
   parser.add_argument('--enable-enlarge-stack', dest='enable_enlarge_stack', action='store_true', default=False)
   parser.add_argument('--enable-inspector', dest='enable_inspector', action='store_true', default=False)
@@ -112,6 +114,12 @@ def main(argv):
   args = parse_args(argv)
   gn_args = ''
   gn_args += get_default_gn_args(args.is_debug, args.enable_enlarge_stack, args.enable_inspector)
+  if args.linux_gtk:
+    if get_current_os() != 'linux':
+      raise SystemExit('--linux-gtk requires a Linux build')
+    # GTK needs a Vulkan loader with desktop surface extensions. ANGLE must
+    # use that same loader when it initializes the SwiftShader fallback.
+    gn_args += 'enable_lynx_gtk=true enable_embedder_lite=false angle_use_custom_libvulkan=false '
   if args.gn_args:
     if not gn_args.endswith(' '):
       gn_args += ' '

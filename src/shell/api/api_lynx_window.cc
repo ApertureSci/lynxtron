@@ -18,10 +18,14 @@
 #include "base/logging.h"
 #include "base/path_service.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/time/time.h"
 #include "gin/converter.h"
 #include "lynx/platform/embedder/public/capi/lynx_env_capi.h"
 #include "shell/api/api_app.h"
 #include "shell/api/api_lynx_template_bundle.h"
+#if defined(LYNXTRON_USE_GTK)
+#include "shell/api/linux/gtk/native_window_gtk.h"
+#endif
 #include "shell/api/lynx_view/lynx_update_meta.h"
 #include "shell/api/lynx_view/lynx_view.h"
 #include "shell/api/lynx_view/lynx_view_builder.h"
@@ -31,6 +35,7 @@
 #include "shell/api/lynx_window_manager.h"
 #include "shell/app/application.h"
 #if ENABLE_HEADLESS
+#include "lynx/platform/embedder/public/lynx_windowless_renderer.h"
 #include "shell/app/native_window_windowless.h"
 #endif
 #include "shell/app/window_list.h"
@@ -42,6 +47,7 @@
 #include "shell/common/gin_helper/object_template_builder.h"
 #include "shell/common/global_thread.h"
 #include "shell/common/node_includes.h"
+#include "shell/common/node_util.h"
 #include "shell/common/options_switches.h"
 #include "shell/common/thread_restrictions.h"
 #include "ui/gfx/geometry/size_conversions.h"
@@ -642,8 +648,14 @@ bool LynxWindow::EnsureLynxView(const std::string* testbench_url) {
 #endif
   if (window_->IsWindowless()) {
 #if ENABLE_HEADLESS
-    windowless_manager_ =
-        WindowlessManager::CreateWindowlessManager(windowless_mode_);
+    WindowlessManager::PaintCallback paint;
+#if BUILDFLAG(IS_LINUX)
+    if (software_render_ && windowless_mode_ == WindowlessMode::kNormal) {
+      paint = base::BindRepeating(&LynxWindow::OnPaint, GetWeakPtr());
+    }
+#endif
+    windowless_manager_ = WindowlessManager::CreateWindowlessManager(
+        windowless_mode_, std::move(paint));
     if (!windowless_manager_) {
       LOG(ERROR) << "Failed to create the requested windowless manager";
       return false;
@@ -668,7 +680,11 @@ bool LynxWindow::EnsureLynxView(const std::string* testbench_url) {
     lynx_view_state_observer_->OnPreLynxViewCreate(&builder);
   }
   lynx_view_ = builder.Build();
-  if (windowless_manager_ && lynx_view_) {
+  if (!lynx_view_) {
+    windowless_manager_.reset();
+    return false;
+  }
+  if (windowless_manager_) {
     windowless_manager_->OnLynxViewCreated(lynx_view_.get());
   }
 #if ENABLE_TESTBENCH_REPLAY
@@ -1093,6 +1109,26 @@ void LynxWindow::OnFirstScreen() {
   Emit("on-first-screen");
 }
 
+void LynxWindow::OnPaint(const std::vector<uint8_t>& pixels,
+                         size_t stride,
+                         size_t height,
+                         bool bgra) {
+  if (!lynx_view_ || !windowless_manager_) {
+    return;
+  }
+  v8::HandleScope handle_scope(isolate());
+  v8::Local<v8::Object> buffer;
+  if (!Buffer::Copy(isolate(), pixels).ToLocal(&buffer)) {
+    return;
+  }
+  auto frame = gin_helper::Dictionary::CreateEmpty(isolate());
+  frame.Set("pixels", buffer);
+  frame.Set("stride", static_cast<double>(stride));
+  frame.Set("height", static_cast<double>(height));
+  frame.Set("format", bgra ? "bgra" : "rgba");
+  EmitWithoutEvent("paint", frame.GetHandle());
+}
+
 void LynxWindow::OnExportComplete(const std::string& output_path,
                                   const std::string& error) {
   v8::HandleScope handle_scope(isolate());
@@ -1188,6 +1224,51 @@ bool LynxWindow::SendGlobalEvent(const std::string& name,
   return true;
 }
 
+bool LynxWindow::SendPointerEvent(const gin_helper::Dictionary& input) {
+#if ENABLE_HEADLESS && BUILDFLAG(IS_LINUX)
+  if (!lynx_view_ || !windowless_manager_ || !window_->IsWindowless() ||
+      !software_render_ || windowless_mode_ != WindowlessMode::kNormal) {
+    return false;
+  }
+  lynx_pointer_event_t event{};
+  event.struct_size = sizeof(event);
+  event.timestamp = base::TimeTicks::Now().since_origin().InMicroseconds();
+  event.device_kind = kLynxPointerDeviceKindTouch;
+  event.scale = 1;
+  std::string type;
+  if (!input.Get("type", &type) || !input.Get("x", &event.x) ||
+      !input.Get("y", &event.y) || !std::isfinite(event.x) ||
+      !std::isfinite(event.y)) {
+    return false;
+  }
+  if (type == "down" || type == "move") {
+    event.phase =
+        type == "down" ? kLynxPointerPhaseDown : kLynxPointerPhaseMove;
+    event.buttons = kLynxPointerMouseButtonsMousePrimary;
+  } else if (type == "up" || type == "cancel") {
+    event.phase = type == "up" ? kLynxPointerPhaseUp : kLynxPointerPhaseCancel;
+  } else if (type == "wheel") {
+    if (!input.Get("deltaX", &event.scroll_delta_x) ||
+        !input.Get("deltaY", &event.scroll_delta_y) ||
+        !std::isfinite(event.scroll_delta_x) ||
+        !std::isfinite(event.scroll_delta_y)) {
+      return false;
+    }
+    event.device = 1;
+    event.device_kind = kLynxPointerDeviceKindMouse;
+    event.phase = kLynxPointerPhaseHover;
+    event.signal_kind = kLynxPointerSignalKindScroll;
+    event.is_precise_scroll = 1;
+  } else {
+    return false;
+  }
+  windowless_manager_->renderer()->SendPointerEvent(&event);
+  return true;
+#else
+  return false;
+#endif
+}
+
 bool LynxWindow::SendTouchEvent(const std::string& name,
                                 int32_t tag,
                                 gin::Arguments* args) {
@@ -1259,6 +1340,23 @@ gin_helper::WrappableBase* LynxWindow::New(gin_helper::ErrorThrower thrower,
     return nullptr;
   }
 
+#if BUILDFLAG(IS_LINUX)
+  if (!ShouldCreateWindowlessNativeWindow(options)) {
+#if defined(LYNXTRON_USE_GTK)
+    if (!EnsureGtkDisplay()) {
+      thrower.ThrowError(
+          "GTK could not open a Wayland or X11 display. "
+          "Use windowless: true for headless rendering.");
+      return nullptr;
+    }
+#else
+    thrower.ThrowError(
+        "This Linux build requires windowless: true. "
+        "Build with --linux-gtk for native windows.");
+    return nullptr;
+#endif
+  }
+#endif
   auto* window = new LynxWindow(args, options);
   if (mode == "export") {
     window->windowless_mode_ = WindowlessMode::kExport;
@@ -1277,6 +1375,7 @@ void LynxWindow::BuildPrototype(v8::Isolate* isolate,
       .SetMethod("updateMetaData", &LynxWindow::UpdateMetaData)
       .SetMethod("setGlobalProps", &LynxWindow::SetGlobalProps)
       .SetMethod("sendGlobalEvent", &LynxWindow::SendGlobalEvent)
+      .SetMethod("sendPointerEvent", &LynxWindow::SendPointerEvent)
       .SetMethod("sendTouchEvent", &LynxWindow::SendTouchEvent);
 }
 

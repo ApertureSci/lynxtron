@@ -5,10 +5,13 @@
 #include "shell/api/lynx_view/windowless_renderer.h"
 
 #include <chrono>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <utility>
 
 #include "base/functional/bind.h"
+#include "base/synchronization/lock.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "lynx/platform/embedder/public/lynx_windowless_renderer.h"
@@ -49,20 +52,43 @@ void PostLynxWindowlessUITask(lynx_task_t task,
 }
 #endif
 
-lynx_windowless_renderer_type_e GetWindowlessRendererType() {
-  return kRendererTypeAccelerated;
-}
-
-class NoopWindowlessRenderer : public lynx::pub::LynxWindowlessRenderer {
+class WindowlessRenderer final : public lynx::pub::LynxWindowlessRenderer {
  public:
-  NoopWindowlessRenderer()
-      : lynx::pub::LynxWindowlessRenderer(GetWindowlessRendererType()) {}
+  explicit WindowlessRenderer(WindowlessManager::PaintCallback paint)
+      : LynxWindowlessRenderer(paint ? kRendererTypeSoftware
+                                     : kRendererTypeAccelerated),
+        paint_(std::move(paint)) {}
 
-  bool OnSoftwarePresent(const void* allocation,
-                         size_t row_bytes,
-                         size_t height) override {
+  bool OnSoftwarePresentV2(const void* allocation,
+                           size_t row_bytes,
+                           size_t height,
+                           lynx_color_type_e format) override {
+    if (!paint_ || !allocation || !height || !row_bytes ||
+        row_bytes > std::numeric_limits<size_t>::max() / height) {
+      return false;
+    }
+    // Clay owns the pixels only during presentation on Raster. If UI falls
+    // behind, replace the pending frame instead of queuing more bitmaps.
+    base::AutoLock guard(lock_);
+    const bool post = pending_.empty();
+    pending_.resize(row_bytes * height);
+    std::memcpy(pending_.data(), allocation, pending_.size());
+    stride_ = row_bytes;
+    bgra_ = format == kLynxColorTypeBGRA_8888;
+    if (post) {
+      GlobalThread::GetUIThreadTaskRunner()->PostTask(
+          FROM_HERE,
+          base::BindOnce(
+              [](std::weak_ptr<LynxWindowlessRenderer> weak) {
+                if (auto renderer = weak.lock()) {
+                  static_cast<WindowlessRenderer*>(renderer.get())->Paint();
+                }
+              },
+              weak_from_this()));
+    }
     return true;
   }
+
   bool OnAcceleratedPresent() override {
     std::weak_ptr<lynx::pub::LynxWindowlessRenderer> renderer =
         weak_from_this();
@@ -94,6 +120,26 @@ class NoopWindowlessRenderer : public lynx::pub::LynxWindowlessRenderer {
             std::move(renderer), task),
         base::Nanoseconds(interval_nanoseconds));
   }
+
+ private:
+  void Paint() {
+    std::vector<uint8_t> pixels;
+    size_t stride;
+    bool bgra;
+    {
+      base::AutoLock guard(lock_);
+      pixels.swap(pending_);
+      stride = stride_;
+      bgra = bgra_;
+    }
+    paint_.Run(pixels, stride, pixels.size() / stride, bgra);
+  }
+
+  const WindowlessManager::PaintCallback paint_;
+  base::Lock lock_;
+  std::vector<uint8_t> pending_ GUARDED_BY(lock_);
+  size_t stride_ GUARDED_BY(lock_) = 0;
+  bool bgra_ GUARDED_BY(lock_) = false;
 };
 
 }  // namespace
@@ -108,11 +154,7 @@ void InitializeWindowlessGlobalUITaskRunner() {
 }
 #endif
 
-std::shared_ptr<lynx::pub::LynxWindowlessRenderer> CreateWindowlessRenderer() {
-  return std::make_shared<NoopWindowlessRenderer>();
-}
-
-DefaultWindowlessManager::DefaultWindowlessManager()
-    : renderer_(CreateWindowlessRenderer()) {}
+DefaultWindowlessManager::DefaultWindowlessManager(PaintCallback paint)
+    : renderer_(std::make_shared<WindowlessRenderer>(std::move(paint))) {}
 
 }  // namespace lynxtron

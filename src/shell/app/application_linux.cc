@@ -8,6 +8,7 @@
 #include "shell/app/javascript_environment.h"
 #include "shell/app/native_window.h"
 #include "shell/app/window_list.h"
+#include "shell/common/application_info.h"
 #include "shell/common/gin_helper/dictionary.h"
 
 namespace lynxtron {
@@ -34,7 +35,7 @@ std::string Application::GetExecutableFileVersion() const {
 }
 
 std::string Application::GetExecutableFileProductName() const {
-  return GetName();
+  return GetApplicationName();
 }
 
 void Application::SetLoginItemSettings(LoginItemSettings settings) {}

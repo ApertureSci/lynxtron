@@ -104,6 +104,7 @@ class LynxWindow : public BaseWindow, public lynxtron::LynxViewClient {
   bool SendTouchEvent(const std::string& name,
                       int32_t tag,
                       gin::Arguments* args);
+  bool SendPointerEvent(const gin_helper::Dictionary& input);
   bool ReloadTemplate(const gin_helper::Dictionary& data,
                       const gin_helper::Dictionary& global_props);
 
@@ -118,6 +119,10 @@ class LynxWindow : public BaseWindow, public lynxtron::LynxViewClient {
   bool EnsureLynxView(const std::string* testbench_url = nullptr);
   void OnExportComplete(const std::string& output_path,
                         const std::string& error);
+  void OnPaint(const std::vector<uint8_t>& pixels,
+               size_t stride,
+               size_t height,
+               bool bgra);
   void OnPageStart(std::string_view url) override;
   void OnLoadSuccess() override;
   void OnFirstScreen() override;

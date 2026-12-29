@@ -13,7 +13,7 @@ namespace lynxtron {
 
 class DefaultWindowlessManager final : public WindowlessManager {
  public:
-  DefaultWindowlessManager();
+  explicit DefaultWindowlessManager(PaintCallback paint);
 
   std::shared_ptr<lynx::pub::LynxWindowlessRenderer> renderer() const override {
     return renderer_;

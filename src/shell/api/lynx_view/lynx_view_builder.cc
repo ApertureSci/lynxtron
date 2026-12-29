@@ -211,7 +211,12 @@ std::unique_ptr<LynxView> LynxViewBuilder::Build() {
 #if ENABLE_TESTBENCH_REPLAY
   view_impl->SetLynxWindow(lynx_window_);
 #endif
-  view_impl->Initialize(impl_->builder.Build());
+  auto core_view = impl_->builder.Build();
+  if (!core_view || !core_view->Impl()) {
+    LOG(ERROR) << "Lynx failed to initialize the platform view";
+    return nullptr;
+  }
+  view_impl->Initialize(std::move(core_view));
   return LynxView::Create(std::move(view_impl));
 }
 }  // namespace lynxtron

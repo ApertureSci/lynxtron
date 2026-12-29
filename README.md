@@ -38,6 +38,10 @@ Lynxtron is an open-source framework inspired by Electron’s vision of uniting 
 ## Documentation
 You can find documentation for Lynxtron on [lynxjs.org/lynxtron](https://lynxjs.org/lynxtron/).
 
+For desktop source builds, see [Liquid Glass](lynxtron_tools/liquid_glass/README.md) for the `backdrop-filter: glass(...)` CSS extension and Linux rendering checks.
+
+Linux x64 source builds can opt into [native GTK4 windows on Wayland and X11](BUILD.md#linux-x64) with `--linux-gtk`. The same executable accepts `windowless: true` without a display.
+
 ## How to Use Lynxtron
 
 ### Quick Start

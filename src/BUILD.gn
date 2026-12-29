@@ -5,6 +5,7 @@ import("//build/config/win/manifest.gni")
 import("//lynx/clay/common/config.gni")
 import("//lynx/config.gni")
 import("//lynx/core/Lynx.gni")
+import("//lynx/platform/linux/gtk.gni")
 import("//testing/test.gni")
 import("//tools/v8_context_snapshot/v8_context_snapshot.gni")
 import("../config.gni")
@@ -502,6 +503,12 @@ if (enable_export) {
   }
 }
 
+if (enable_lynx_gtk) {
+  assert(is_linux && enable_skity && enable_software_rendering &&
+             !enable_embedder_lite,
+         "GTK needs the full Linux embedder and Skity fallback.")
+}
+
 source_set("lynxtron_lib") {
   public_configs = [
     ":lynxtron_lib_config",
@@ -851,19 +858,36 @@ source_set("lynxtron_lib") {
       "shell/api/api_menu_linux.cc",
       "shell/api/api_native_image_linux.cc",
       "shell/api/api_power_monitor_linux.cc",
-      "shell/api/native_window_linux.cc",
-      "shell/api/ui/file_dialog_linux.cc",
-      "shell/api/ui/message_box_linux.cc",
       "shell/app/application_linux.cc",
       "shell/app/icon_manager_linux.cc",
       "shell/app/relauncher_linux.cc",
       "shell/common/application_info_linux.cc",
       "shell/common/node_bindings_linux.cc",
-      "shell/common/platform_util_linux.cc",
       "shell/common/process_singleton/process_singleton_lock_posix.cc",
       "shell/common/process_singleton/process_singleton_lock_posix.h",
       "shell/common/process_singleton/process_singleton_posix.cc",
     ]
+    if (enable_lynx_gtk) {
+      configs += [ "//lynx/clay/shell/platform/linux/gtk:gtk4" ]
+      defines += [ "LYNXTRON_USE_GTK=1" ]
+      sources += [
+        "shell/api/linux/gtk/api_clipboard_gtk4_linux.cc",
+        "shell/api/linux/gtk/file_dialog_gtk4_linux.cc",
+        "shell/api/linux/gtk/gtk4_dialog_presentation.h",
+        "shell/api/linux/gtk/gtk4_message_dialog_layout.h",
+        "shell/api/linux/gtk/message_box_gtk4_linux.cc",
+        "shell/api/linux/gtk/native_window_gtk.cc",
+        "shell/api/linux/gtk/native_window_gtk.h",
+        "shell/api/linux/gtk/platform_util_gtk.cc",
+      ]
+    } else {
+      sources += [
+        "shell/api/native_window_linux.cc",
+        "shell/api/ui/file_dialog_linux.cc",
+        "shell/api/ui/message_box_linux.cc",
+        "shell/common/platform_util_linux.cc",
+      ]
+    }
   }
 
   if (is_win) {
@@ -1273,6 +1297,8 @@ if (is_win) {
 }
 
 if (is_linux) {
+  import("//build/config/compiler/compiler.gni")
+
   executable("lynxtron_app") {
     output_name = "lynxtron"
 
@@ -1283,6 +1309,12 @@ if (is_linux) {
     ]
 
     configs += lynxtron_lib_extra_configs
+    if (enable_lynx_gtk && use_thin_lto && !optimize_for_size) {
+      # The default Chromium executable config links ThinLTO at --lto-O0.
+      # Enable cross-module optimization for speed-optimized GTK builds.
+      configs -= [ "//build/config/compiler:thinlto_optimize_default" ]
+      configs += [ "//build/config/compiler:thinlto_optimize_max" ]
+    }
 
     ldflags = [
       "-Wl,--export-dynamic",
@@ -1348,11 +1380,30 @@ template("dist_zip") {
       depfile = "$target_gen_dir/$target_name.d"
       args += [ rebase_path(depfile, root_build_dir) ]
     }
+    if (enable_lynx_gtk) {
+      args += [ "--system-vulkan" ]
+    }
+  }
+}
+
+if (enable_lynx_gtk) {
+  copy("gtk_runtime_notices") {
+    sources = [
+      "//LICENSE",
+      "//LICENSE.chromium",
+      "//LICENSE.chromium_os",
+      "//third_party/skity/GLASS_NOTICE",
+      "//lynx/clay/shell/platform/linux/gtk/FLUTTER_KEY_MAPPING_LICENSE",
+    ]
+    outputs = [ "$root_out_dir/resources/licenses/{{source_file_part}}" ]
   }
 }
 
 dist_zip("lynxtron_dist_zip") {
   data_deps = [ ":lynxtron_app" ]
+  if (enable_lynx_gtk) {
+    data_deps += [ ":gtk_runtime_notices" ]
+  }
   if (is_win) {
     data_deps += lynxtron_win_dist_extra_deps
     data = [

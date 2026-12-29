@@ -1,6 +1,6 @@
 # How to Build
 
-Currently supports macOS and Windows.
+Source builds support macOS, Windows and Linux. Native Linux windows are experimental.
 
 Dependencies:
 
@@ -20,6 +20,58 @@ git config --global core.eol lf
 ```
 
 ## Build Steps
+
+### Linux x64
+
+From the root of this checkout, with a native x64 Linux toolchain, `pkg-config`,
+Python, Node and the Habitat build prerequisites installed:
+
+```sh
+source lynxtron_tools/envsetup.sh
+python3 lynxtron_tools/prepare_build_env.py --skip-cache-fill
+python3 build/linux/sysroot_scripts/install-sysroot.py --arch=amd64
+python3 lynxtron_tools/gn/gn.py --linux-cpu x64 --linux-gtk
+ninja -C out/Release lynxtron_app
+out/Release/lynxtron /absolute/path/to/app
+```
+
+The target sysroot needs GTK ≥ 4.8 and libepoxy headers and pkg-config metadata.
+Install the GTK4, libepoxy, Mesa or vendor GL and Vulkan loader runtime libraries
+on the host. On Debian 12 the relevant packages include `libgtk-4-1`, `libepoxy0`,
+`libegl1`, `libgl1`, `libgl1-mesa-dri` and `libvulkan1`. The system Vulkan loader
+must support desktop surfaces. Keep the SwiftShader ICD and its shared library
+with the executable. Avoid putting the build directory ahead of system libraries
+in `LD_LIBRARY_PATH`: Chromium's headless `libvulkan.so.1` can mask the desktop
+loader and make GTK fail at startup.
+
+Omit `--linux-gtk` for a headless-only build without GTK. The switch sets
+`enable_lynx_gtk=true enable_embedder_lite=false angle_use_custom_libvulkan=false`.
+The [Lynx dependency](src/dependencies/DEPS.lynx) pins the ApertureSci fork
+with the native Linux renderer. Both configurations keep `is_headless=true`
+for desktop text input and explicit windowless views. Native windows
+work without FFmpeg. For optional export add
+`--gn-args='enable_export=true enable_frame_tick_fence=true'` and the
+[export dependencies](lynxtron_tools/liquid_glass/README.md#linux-windowless-e2e).
+Run `ninja -C out/Release lynxtron_dist_zip` to create `out/Release/dist.zip`.
+The GTK archive includes SwiftShader and the glass and key mapping notices;
+it uses the system Vulkan loader. In the Linux composite build action,
+`enable-gtk: 'true'` selects this configuration. Existing jobs default to
+headless builds.
+
+For a Linux GTK Release build optimized for speed, replace the GN generation
+step above with:
+
+```sh
+python3 lynxtron_tools/gn/gn.py --linux-cpu x64 --linux-gtk \
+  --gn-args='optimize_for_size=false lynxtron_optimize_min_size_target_patterns=[] use_thin_lto=true thin_lto_enable_optimizations=true'
+```
+
+This selects `-O2` for Lynx, Skity and the shell, and `--lto-O2` for the
+executable. The default Release profile favors size. Leave
+`LYNX_GTK_FRAME_TRACE` unset when measuring performance.
+
+See the [GTK backend notes](src/shell/api/linux/gtk/README.md) for smoke tests,
+platform limitations and attribution.
 
 ### macOS
 
