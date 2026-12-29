@@ -93,6 +93,30 @@ build virtual environment for `lynxtron_tools/ci_ninja.py`. Search for
 `[runner]` in the live log for progress, resource samples and the Ninja
 job limit. The monitor is optional for local builds.
 
+### ApertureSci npm alpha
+
+Use the tested `dist.zip` from each of the `lynxtron-linux-x64` (GTK4) and
+`lynxtron-win32-x64` artifacts. Verify the downloaded artifacts, then place the
+two inner ZIPs in `out/archives/` as `lynxtron-v0.0.35-alpha.0-linux-x64.zip`
+and `lynxtron-v0.0.35-alpha.0-win32-x64.zip`, substituting the release version.
+From the repository root:
+
+```sh
+version=0.0.35-alpha.0
+stage="out/npm/$version/stage"
+node src/packages/runtime-npm/prepare-alpha.cjs "$version" out/archives "$stage"
+mkdir -p "out/npm/$version/tgz"
+npm pack "$stage"/lynxtron* --ignore-scripts --pack-destination "out/npm/$version/tgz"
+```
+
+Staging requires an empty output directory. It preserves the source workspace
+and upstream publisher. Test the tarballs with optional dependencies enabled
+and no `LYNXTRON_EXECUTABLE` or `LYNXTRON_BINARY_URL` override. Publish
+the two runtime tarballs first with `npm publish ./file.tgz --access public
+--tag alpha`. Check the public tarball integrities and `alpha` tags against
+`npm pack --json` before publishing the main tarball with the same options.
+See [installation and Linux dependencies](src/packages/runtime-npm/alpha.md).
+
 ### macOS
 
 ```

@@ -1,4 +1,6 @@
-const VALID_RUNTIME_VARIANTS = Object.freeze(['release', 'devtool']);
+const manifest = require('./package.json');
+const VALID_RUNTIME_VARIANTS = Object.freeze(manifest.lynxtronRuntimeVariants ?? ['release', 'devtool']);
+const DEFAULT_RUNTIME_VARIANT = VALID_RUNTIME_VARIANTS.includes('devtool') ? 'devtool' : 'release';
 
 function normalizeRuntimeVariant(value, fallback = 'release') {
   const variant = value == null ? fallback : value;
@@ -64,14 +66,15 @@ function resolveRuntimeVariant({
 
 const RUNTIME_PLATFORMS = Object.freeze([
   ['darwin', 'arm64'], ['darwin', 'x64'], ['linux', 'x64'], ['win32', 'x64'],
-]);
+].filter(([os, cpu]) => (!manifest.os || manifest.os.includes(os)) &&
+  (!manifest.cpu || manifest.cpu.includes(cpu))));
 
-function getRuntimePackageName({ platform, arch, variant = 'release' }) {
+function getRuntimePackageName({ platform, arch, variant = 'release' }, frameworkName = manifest.name) {
   if (!RUNTIME_PLATFORMS.some(([os, cpu]) => os === platform && cpu === arch)) {
     throw new Error(`Lynxtron npm runtime is not available for ${platform}-${arch}`);
   }
   const suffix = normalizeRuntimeVariant(variant) === 'devtool' ? '-devtool' : '';
-  return `@lynx-js/lynxtron-runtime-${platform}-${arch}${suffix}`;
+  return `${frameworkName}-runtime-${platform}-${arch}${suffix}`;
 }
 
 function getRuntimeExecutableRelativePath(platform) {
@@ -82,6 +85,7 @@ function getRuntimeExecutableRelativePath(platform) {
 }
 
 module.exports = {
+  DEFAULT_RUNTIME_VARIANT,
   RUNTIME_PLATFORMS,
   getRuntimePackageName,
   getRuntimeExecutableRelativePath,

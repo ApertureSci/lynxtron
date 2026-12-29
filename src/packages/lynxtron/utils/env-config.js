@@ -27,6 +27,7 @@ export const BASE_URL = '';
 const pckJson = JSON.parse(fs.readFileSync(path.join(__dirname, "..", 'package.json'), 'utf8'));
 
 export const VERSION = pckJson.version;
+export const PACKAGE_NAME = pckJson.name;
 
 // Only the OSS publishing preparation opts into npm runtime distribution.
 export const RUNTIME_DISTRIBUTION = pckJson.lynxtronRuntimeDistribution || 'archive';

@@ -48,3 +48,11 @@ jobs:
           node src/spec/case/lynx-card/build-all.js --project liquid-glass
       - name: Test packaged native and windowless views
         run: bash lynxtron_tools/liquid_glass/gtk-ci.sh out/Release/dist.zip
+      - name: Upload tested ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: lynxtron-linux-x64
+          path: lynxtron/out/Release/dist.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

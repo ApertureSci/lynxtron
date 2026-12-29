@@ -10,6 +10,7 @@ import { downloadBinary } from './utils/download.js';
 import {
   ARCH,
   BASE_URL,
+  PACKAGE_NAME,
   PLATFORM,
   RUNTIME_DISTRIBUTION,
   PLATFROM_EXE_PATH,
@@ -54,7 +55,7 @@ export function getRuntimeDownloadUrl({
 }
 
 export async function ensureRuntime({
-  variant,
+  variant = runtimeArtifacts.DEFAULT_RUNTIME_VARIANT,
   distribution = RUNTIME_DISTRIBUTION,
   baseUrl = BASE_URL,
   customUrl,
@@ -71,7 +72,7 @@ export async function ensureRuntime({
   download = downloadBinary,
   extract = extractRuntimeArchive,
 } = {}) {
-  const normalizedVariant = normalizeRuntimeVariant(variant, 'devtool');
+  const normalizedVariant = normalizeRuntimeVariant(variant, runtimeArtifacts.DEFAULT_RUNTIME_VARIANT);
   const runtimeDirectory = getRuntimeDirectory(normalizedVariant, packageRoot);
   const executablePath = path.join(runtimeDirectory, executableRelativePath);
 
@@ -149,7 +150,7 @@ export async function ensureTargetRuntime({ platform, arch, version = VERSION,
   if (!cacheRoot) {
     const { loadRegistryOptions } = await import('./runtime-package.js');
     const options = await loadRegistryOptions(cwd);
-    cacheRoot = path.join(options.cache, 'lynxtron-runtimes');
+    cacheRoot = path.join(options.cache, 'lynxtron-runtimes', PACKAGE_NAME);
   }
   if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
     throw new Error(`Invalid runtime version: ${version}`);

@@ -1,4 +1,6 @@
-export const POSTINSTALL_RUNTIME_VARIANT = 'devtool';
+import runtimeArtifacts from './runtime-artifacts.cjs';
+
+export const POSTINSTALL_RUNTIME_VARIANT = runtimeArtifacts.DEFAULT_RUNTIME_VARIANT;
 
 export function shouldSkipPostinstallRuntime(env = process.env) {
   return (

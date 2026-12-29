@@ -26,7 +26,7 @@ export async function copyRuntimePackageArchive({ platform, arch, variant, versi
   catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; }
   if (manifestPath) {
     const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
-    if (manifest.version === version) {
+    if (manifest.name === name && manifest.version === version) {
       await fs.copyFile(path.join(path.dirname(manifestPath), 'runtime.zip'), archivePath);
       return;
     }

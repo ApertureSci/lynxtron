@@ -9,7 +9,7 @@ const { cliVariant, forwardedArgs } = parseRuntimeArguments(process.argv.slice(2
 const variant = resolveRuntimeVariant({
   cliVariant,
   envVariant: process.env.LYNXTRON_RUNTIME_VARIANT,
-  defaultVariant: 'devtool',
+  defaultVariant: runtimeArtifacts.DEFAULT_RUNTIME_VARIANT,
 });
 const { executablePath: lynxtron } = await ensureRuntime({
   variant,

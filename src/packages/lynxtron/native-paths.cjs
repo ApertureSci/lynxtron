@@ -1,29 +1,15 @@
 const path = require('node:path');
-const { normalizeRuntimeVariant } = require('./runtime-artifacts.cjs');
+const { DEFAULT_RUNTIME_VARIANT, getRuntimeExecutableRelativePath, normalizeRuntimeVariant } = require('./runtime-artifacts.cjs');
 
 const packageRoot = __dirname;
 const distRoot = path.join(packageRoot, 'dist');
 
-function platformExecutableName() {
-  if (process.platform === 'win32') {
-    return 'lynxtron.exe';
-  }
-
-  if (process.platform === 'darwin') {
-    return path.join('lynxtron.app', 'Contents', 'MacOS', 'lynxtron');
-  }
-
-  throw new Error(
-    `lynxtron builds are not available on platform: ${process.platform}`
-  );
-}
-
-function getRuntimeRoot(variant = 'devtool') {
+function getRuntimeRoot(variant = DEFAULT_RUNTIME_VARIANT) {
   return path.join(distRoot, normalizeRuntimeVariant(variant));
 }
 
-function getExecutablePath(variant = 'devtool') {
-  return path.join(getRuntimeRoot(variant), platformExecutableName());
+function getExecutablePath(variant) {
+  return path.join(getRuntimeRoot(variant), getRuntimeExecutableRelativePath(process.platform));
 }
 
 const executablePath = getExecutablePath();
