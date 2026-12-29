@@ -26,6 +26,8 @@ jobs:
         with:
           path: lynxtron
           persist-credentials: false
+      - name: Test build monitoring
+        run: python3 -B -m unittest -v lynxtron_tools.test_linux_ninja
       - name: Install runtime and display dependencies
         run: |
           sudo apt-get update
@@ -44,7 +46,7 @@ jobs:
       - name: Package runtime and build test card
         run: |
           source lynxtron_tools/envsetup.sh
-          ninja -C out/Release lynxtron_dist_zip
+          python3 lynxtron_tools/linux_ninja.py out/Release lynxtron_dist_zip
           node src/spec/case/lynx-card/build-all.js --project liquid-glass
       - name: Test packaged native and windowless views
         run: bash lynxtron_tools/liquid_glass/gtk-ci.sh out/Release/dist.zip

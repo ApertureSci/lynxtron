@@ -83,6 +83,10 @@ runs:
           GN_EXTRA_ARGS+=(--gn-args="$EXTRA_GN_ARGS")
         fi
         python3 lynxtron_tools/gn/gn.py --linux-cpu ${{ inputs.build-arch }} "${GN_EXTRA_ARGS[@]}"
-        ninja -C out/Release lynxtron_app
+        if [ "${{ inputs.enable-gtk }}" = "true" ]; then
+          python3 lynxtron_tools/linux_ninja.py out/Release lynxtron_app
+        else
+          ninja -C out/Release lynxtron_app
+        fi
         grep -q 'USE_PARTITION_ALLOC_AS_MALLOC() (0)' out/Release/gen/base/allocator/partition_allocator/src/partition_alloc/buildflags.h
         grep -q 'ENABLE_BACKUP_REF_PTR_SUPPORT() (0)' out/Release/gen/base/allocator/partition_allocator/src/partition_alloc/buildflags.h

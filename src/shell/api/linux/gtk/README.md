@@ -77,6 +77,23 @@ repository root to repeat its checks. The script extracts the ZIP into a
 temporary directory, tests without a display, then runs a mixed GL and
 SwiftShader session with `xvfb-run` and the Mesa software GL driver.
 
+### Build diagnostics
+
+The GTK workflow runs `python3 lynxtron_tools/linux_ninja.py out/Release
+lynxtron_app` and uses the same wrapper for `lynxtron_dist_zip`. Each invocation
+sets `-j` to the smaller of `nproc` and the number of 2 GiB jobs that fit in
+`MemAvailable` after a 2 GiB reserve, with a minimum of one job. ThinLTO's
+internal linker threads are independent of Ninja's job limit.
+
+In the live Actions log, search for `[runner]`. Samples at startup, every
+60 seconds and on exit include Ninja progress, seconds since the last status
+line, CPU utilization over the sample interval, one-minute load average,
+available memory, swap usage and free space on the build filesystem.
+Periodic samples also list up to five build processes by resident memory
+(`RSS` in KiB, `%CPU` averaged over each process's lifetime). Long compiler
+or linker steps can keep using CPU while the completed step count stays flat.
+The downloadable log may lag behind the live view.
+
 ## Scope
 
 Linux x64 checks cover Wayland at 1× and 2× and X11, including an Intel
