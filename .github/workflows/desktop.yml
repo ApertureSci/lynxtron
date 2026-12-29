@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: desktop-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   runtime:
     name: ${{ matrix.platform }}-${{ matrix.arch }}
@@ -26,7 +30,6 @@ jobs:
       RELEASE_ARGS: >-
         cc_wrapper="" symbol_level=0 optimize_for_size=false
         lynxtron_optimize_min_size_target_patterns=[]
-        use_thin_lto=true thin_lto_enable_optimizations=true
     steps:
       - name: Configure Git on Windows
         if: runner.os == 'Windows'
@@ -64,6 +67,7 @@ jobs:
         uses: ./lynxtron/.github/actions/macos-lynxtron-build
         with:
           build-arch: ${{ matrix.arch }}
+          # Preserve build_disable_thin_lto_mac.patch for Node symbols.
           gn-args: ${{ env.RELEASE_ARGS }}
       - name: Build Windows Release
         if: runner.os == 'Windows'
@@ -71,7 +75,7 @@ jobs:
         with:
           build-arch: ${{ matrix.arch }}
           build-target: lynxtron_dist_zip
-          gn-args: ${{ env.RELEASE_ARGS }}
+          gn-args: ${{ env.RELEASE_ARGS }} use_thin_lto=true thin_lto_enable_optimizations=true
       - name: Build Liquid Glass test card
         working-directory: lynxtron
         run: node src/spec/case/lynx-card/build-all.js --project liquid-glass
