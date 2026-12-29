@@ -3,6 +3,7 @@
 # LICENSE file in the root directory of this source tree.
 """Exercise the macOS or Windows runtime outside its build directory."""
 
+import argparse
 import os
 from pathlib import Path
 import subprocess
@@ -11,7 +12,17 @@ import tempfile
 import zipfile
 
 
-def main(arch):
+def verify_arm64(directory, executable):
+    contents = directory / "lynxtron.app/Contents"
+    framework = contents / "Frameworks/Lynxtron Framework.framework/Lynxtron Framework"
+    for binary in (directory / executable, framework, *contents.rglob("*.dylib")):
+        subprocess.run(["lipo", binary, "-verify_arch", "arm64"], check=True)
+        print(f"Verified arm64: {binary.relative_to(directory)}")
+
+
+def main(arch, verify_arch_only=False):
+    if verify_arch_only and (sys.platform != "darwin" or arch != "arm64"):
+        raise SystemExit("--verify-arch-only requires an arm64 macOS target")
     root = Path(__file__).resolve().parents[2]
     release = root / "out/Release"
     archive = release / "dist.zip"
@@ -37,6 +48,10 @@ def main(arch):
         tmp = Path(directory)
         if sys.platform == "darwin":
             subprocess.run(["ditto", "-x", "-k", archive, tmp], check=True)
+            if verify_arch_only:
+                verify_arm64(tmp, executable)
+                print("Cross-build: native window smoke test not run on Intel.")
+                return
         else:
             with zipfile.ZipFile(archive) as package:
                 package.extractall(tmp)
@@ -54,4 +69,7 @@ def main(arch):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    parser = argparse.ArgumentParser()
+    parser.add_argument("arch", choices=("x64", "arm64"))
+    parser.add_argument("--verify-arch-only", action="store_true")
+    main(**vars(parser.parse_args()))
