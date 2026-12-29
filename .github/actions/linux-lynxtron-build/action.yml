@@ -84,7 +84,9 @@ runs:
         fi
         python3 lynxtron_tools/gn/gn.py --linux-cpu ${{ inputs.build-arch }} "${GN_EXTRA_ARGS[@]}"
         if [ "${{ inputs.enable-gtk }}" = "true" ]; then
-          python3 lynxtron_tools/linux_ninja.py out/Release lynxtron_app
+          python3 -m pip install --only-binary=:all: psutil==7.2.2
+          python3 -B -m unittest -v lynxtron_tools.test_ci_ninja
+          python3 lynxtron_tools/ci_ninja.py out/Release lynxtron_app
         else
           ninja -C out/Release lynxtron_app
         fi

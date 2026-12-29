@@ -1,0 +1,89 @@
+name: macOS and Windows
+
+on:
+  pull_request:
+  push:
+    branches: [ci/hosted-desktop, feature/linux-gtk4, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    name: ${{ matrix.platform }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: darwin, arch: arm64, runner: macos-15 }
+          - { platform: darwin, arch: x64, runner: macos-15-intel }
+          - { platform: win32, arch: x64, runner: windows-2022 }
+    env:
+      PYTHONUTF8: '1'
+      RELEASE_ARGS: >-
+        cc_wrapper="" symbol_level=0 optimize_for_size=false
+        lynxtron_optimize_min_size_target_patterns=[]
+        use_thin_lto=true thin_lto_enable_optimizations=true
+    steps:
+      - name: Configure Git on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          git config --global core.eol lf
+          git config --global http.sslBackend schannel
+          git config --global http.version HTTP/1.1
+          Get-PSDrive -PSProvider FileSystem
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: lynxtron
+          persist-credentials: false
+      - if: runner.os == 'macOS'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - if: runner.os == 'macOS'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.18.0'
+      - name: Check macOS build tools
+        if: runner.os == 'macOS'
+        working-directory: lynxtron
+        run: |
+          uname -m
+          df -h .
+          xcodebuild -version
+          xcrun --find metal
+          python3 -B -m unittest -v lynxtron_tools.test_prepare_mac_cross_compile_env
+      - name: Build macOS Release
+        if: runner.os == 'macOS'
+        uses: ./lynxtron/.github/actions/macos-lynxtron-build
+        with:
+          build-arch: ${{ matrix.arch }}
+          gn-args: ${{ env.RELEASE_ARGS }}
+      - name: Build Windows Release
+        if: runner.os == 'Windows'
+        uses: ./lynxtron/.github/actions/windows-lynxtron-build
+        with:
+          build-arch: ${{ matrix.arch }}
+          build-target: lynxtron_dist_zip
+          gn-args: ${{ env.RELEASE_ARGS }}
+      - name: Build Liquid Glass test card
+        working-directory: lynxtron
+        run: node src/spec/case/lynx-card/build-all.js --project liquid-glass
+      - name: Package and test the native window
+        working-directory: lynxtron
+        timeout-minutes: 5
+        run: python lynxtron_tools/liquid_glass/desktop-ci.py ${{ matrix.arch }}
+      - name: Upload tested ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: lynxtron-${{ matrix.platform }}-${{ matrix.arch }}
+          path: lynxtron/out/Release/dist.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

@@ -75,6 +75,22 @@ executable. The default Release profile favors size. Leave
 See the [GTK backend notes](src/shell/api/linux/gtk/README.md) for smoke tests,
 platform limitations and attribution.
 
+### GitHub-hosted desktop CI
+
+`.github/workflows/desktop.yml` builds macOS arm64, macOS x64 and Windows
+x64 on separate GitHub-hosted machines. Each job builds a speed-optimized
+Release with ThinLTO, extracts its ZIP into a temporary directory, then
+loads the Liquid Glass card in a native window and checks the first-screen
+event, visibility, teardown and runtime architecture. It requests software
+rendering because the VMs may lack GPU access. This smoke test does not
+verify shader output or compare pixels. Successful ZIPs are available as
+Actions artifacts for seven days. The workflow does not publish to npm.
+
+The hosted desktop jobs and Linux GTK job install `psutil==7.2.2` in the
+build virtual environment for `lynxtron_tools/ci_ninja.py`. Search for
+`[runner]` in the live log for progress, resource samples and the Ninja
+job limit. The monitor is optional for local builds.
+
 ### macOS
 
 ```

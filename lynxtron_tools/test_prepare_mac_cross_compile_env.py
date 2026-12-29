@@ -56,7 +56,7 @@ class MacCrossCompileTest(unittest.TestCase):
                 tools = runpy.run_path(str(setup.ROOT / 'src/dependencies/DEPS.tools_shared'),
                                       init_globals={'root_dir': str(setup.ROOT / 'src')})['deps']
             self.assertIn(suffix, deps['../third_party/cef_binary']['url'])
-            self.assertIn('macos-universal', deps['../buildtools/cmake']['url'])
+            self.assertIn('macos-universal', tools['../buildtools/cmake']['url'])
             self.assertIn('darwin-arm64', tools['../buildtools/node']['url'])
 
     def test_unsupported_target_fails_before_setup(self):

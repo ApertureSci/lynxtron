@@ -10,11 +10,15 @@ inputs:
     description: Whether to enable the inspector (true/false).
     required: false
     default: 'false'
+  gn-args:
+    description: Extra Release GN arguments.
+    default: ''
 
 runs:
   using: composite
   steps:
     - name: Install Common Dependencies
+      if: runner.environment != 'github-hosted'
       uses: ./lynxtron/.github/actions/common-deps
       with:
         run-habitat-sync: 'false'
@@ -30,6 +34,8 @@ runs:
         python3 lynxtron_tools/prepare_build_env.py --skip-cache-fill
     - name: Build macOS Lynxtron
       shell: bash
+      env:
+        EXTRA_GN_ARGS: ${{ inputs.gn-args }}
       run: |-
         set -x
         cd ${{ github.workspace }}/lynxtron
@@ -38,7 +44,13 @@ runs:
         if [ "${{ inputs.enable-inspector }}" = "true" ]; then
           GN_EXTRA_ARGS="--enable-inspector"
         fi
-        python3 lynxtron_tools/gn/gn.py --mac-cpu ${{ inputs.build-arch }} $GN_EXTRA_ARGS
-        ninja -C out/Release lynxtron_app
+        python3 lynxtron_tools/gn/gn.py --mac-cpu ${{ inputs.build-arch }} $GN_EXTRA_ARGS --gn-args="$EXTRA_GN_ARGS"
+        if [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]; then
+          python3 -m pip install --only-binary=:all: psutil==7.2.2
+          python3 -B -m unittest -v lynxtron_tools.test_ci_ninja
+          python3 lynxtron_tools/ci_ninja.py out/Release lynxtron_app
+        else
+          ninja -C out/Release lynxtron_app
+        fi
         grep -q 'USE_PARTITION_ALLOC_AS_MALLOC() (0)' out/Release/gen/base/allocator/partition_allocator/src/partition_alloc/buildflags.h
         grep -q 'ENABLE_BACKUP_REF_PTR_SUPPORT() (0)' out/Release/gen/base/allocator/partition_allocator/src/partition_alloc/buildflags.h

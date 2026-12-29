@@ -3,21 +3,19 @@
 # LICENSE file in the root directory of this source tree.
 import contextlib
 import io
-import sys
 import threading
 import unittest
 from unittest import mock
 
-from lynxtron_tools import linux_ninja
+from lynxtron_tools import ci_ninja
 
 
 class NinjaMonitorTest(unittest.TestCase):
     def test_memory_and_cpu_limits(self):
-        self.assertEqual(linux_ninja.job_limit(4, 16000), 4)
-        self.assertEqual(linux_ninja.job_limit(8, 8192), 3)
-        self.assertEqual(linux_ninja.job_limit(4, 1024), 1)
+        self.assertEqual(ci_ninja.job_limit(4, 16000), 4)
+        self.assertEqual(ci_ninja.job_limit(8, 8192), 3)
+        self.assertEqual(ci_ninja.job_limit(4, 1024), 1)
 
-    @unittest.skipUnless(sys.platform == "linux", "Reads Linux /proc")
     def test_reports_during_silent_step_and_preserves_failure(self):
         sampled = threading.Event()
 
@@ -28,15 +26,14 @@ class NinjaMonitorTest(unittest.TestCase):
 
         log = io.StringIO()
         with (
-            mock.patch.object(linux_ninja.subprocess, "Popen") as popen,
-            mock.patch.object(linux_ninja.subprocess, "check_output", return_value=b"2"),
-            mock.patch.object(linux_ninja, "report_processes", sampled.set),
+            mock.patch.object(ci_ninja.subprocess, "Popen") as popen,
+            mock.patch.object(ci_ninja, "report_processes", sampled.set),
             contextlib.redirect_stdout(log),
         ):
             ninja = popen.return_value.__enter__.return_value
             ninja.stdout = output()
             ninja.wait.return_value = 1
-            self.assertEqual(linux_ninja.run(".", "app", interval=0.01), 1)
+            self.assertEqual(ci_ninja.run(".", "app", interval=0.01), 1)
 
         text = log.getvalue()
         self.assertLess(text.index("[runner] ninja=1/2"), text.index("FAILED: second.o"))
