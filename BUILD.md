@@ -55,8 +55,10 @@ work without FFmpeg. For optional export add
 Run `ninja -C out/Release lynxtron_dist_zip` to create `out/Release/dist.zip`.
 The GTK archive includes SwiftShader and the glass and key mapping notices;
 it uses the system Vulkan loader. In the Linux composite build action,
-`enable-gtk: 'true'` selects this configuration. Existing jobs default to
-headless builds.
+`enable-gtk: 'true'` selects this configuration. The [Linux GTK4
+workflow](.github/workflows/linux-gtk.yml) tests the x64 ZIP on pull requests
+and pushes to `feature/linux-gtk4` or `main`. The standard Linux build and
+publish jobs still default to headless builds.
 
 For a Linux GTK Release build optimized for speed, replace the GN generation
 step above with:

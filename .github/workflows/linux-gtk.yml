@@ -1,0 +1,50 @@
+name: Linux GTK4
+
+on:
+  pull_request:
+  push:
+    branches: [feature/linux-gtk4, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-gtk-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gtk-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    defaults:
+      run:
+        working-directory: lynxtron
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: lynxtron
+          persist-credentials: false
+      - name: Install runtime and display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-1 libepoxy0 libegl1 libgl1-mesa-dri libglx-mesa0 libvulkan1 \
+            fonts-dejavu-core xvfb xauth imagemagick
+      - name: Build GTK4 Release
+        uses: ./lynxtron/.github/actions/linux-lynxtron-build
+        with:
+          build-arch: x64
+          enable-gtk: 'true'
+          gn-args: >-
+            cc_wrapper="" symbol_level=0 optimize_for_size=false
+            lynxtron_optimize_min_size_target_patterns=[]
+            use_thin_lto=true thin_lto_enable_optimizations=true
+      - name: Package runtime and build test card
+        run: |
+          source lynxtron_tools/envsetup.sh
+          ninja -C out/Release lynxtron_dist_zip
+          node src/spec/case/lynx-card/build-all.js --project liquid-glass
+      - name: Test packaged native and windowless views
+        run: bash lynxtron_tools/liquid_glass/gtk-ci.sh out/Release/dist.zip

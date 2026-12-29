@@ -59,9 +59,9 @@ and close real windows and cancel a message box. Add `GTK_TEST_CLIPBOARD=1`
 only in an isolated session: the text, HTML and PNG checks replace and
 clear the system clipboard. Mixed mode opens a second native window with
 the opposite software preference and checks foreground and glass pixels in a
-windowless view. `GTK_TEST_PIXELS=1` additionally requires ImageMagick 7
-with X11 support. It checks the foreground marker and three tint samples
-in each presented GTK window at scale 1. `GTK_TEST_CYCLES` repeatedly loads
+windowless view. `GTK_TEST_PIXELS=1` additionally requires ImageMagick's
+`import` command with X11 support. It checks the foreground marker and three
+tint samples in each presented GTK window at scale 1. `GTK_TEST_CYCLES` repeatedly loads
 and destroys hidden views to exercise GL resource cleanup. In mixed mode
 or without a display it also destroys offscreen views on the first `paint`.
 Check that the log contains no `destroyed thread host` messages. Look for `GTK4 GL texture present PASS`,
@@ -69,6 +69,13 @@ Check that the log contains no `destroyed thread host` messages. Look for `GTK4 
 Software fallback and these tests work without the optional export feature.
 Only `LYNX_GTK_FRAME_TRACE=1` enables the frame counters and timing logs.
 Unset it or use `0` during normal use and performance measurements.
+
+The [Linux GTK4 workflow](../../../../../.github/workflows/linux-gtk.yml)
+builds the x64 Release ZIP on Ubuntu. After building the test card, run
+`bash lynxtron_tools/liquid_glass/gtk-ci.sh out/Release/dist.zip` from the
+repository root to repeat its checks. The script extracts the ZIP into a
+temporary directory, tests without a display, then runs a mixed GL and
+SwiftShader session with `xvfb-run` and the Mesa software GL driver.
 
 ## Scope
 

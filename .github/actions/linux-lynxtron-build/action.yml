@@ -31,6 +31,8 @@ runs:
       with:
         node-version: '22.18.0'
     - name: Install Common Dependencies
+      # With sync disabled this step only restores the Lynx runner cache.
+      if: inputs.enable-gtk != 'true' || runner.environment != 'github-hosted'
       uses: ./lynxtron/.github/actions/common-deps
       with:
         run-habitat-sync: 'false'
@@ -64,6 +66,8 @@ runs:
         python3 build/linux/sysroot_scripts/install-sysroot.py --arch="$SYSROOT_ARCH"
     - name: Build Linux Lynxtron
       shell: bash
+      env:
+        EXTRA_GN_ARGS: ${{ inputs.gn-args }}
       run: |
         set -euxo pipefail
         cd "${{ github.workspace }}/lynxtron"
@@ -75,8 +79,8 @@ runs:
         if [ "${{ inputs.enable-gtk }}" = "true" ]; then
           GN_EXTRA_ARGS+=(--linux-gtk)
         fi
-        if [ -n "${{ inputs.gn-args }}" ]; then
-          GN_EXTRA_ARGS+=(--gn-args="${{ inputs.gn-args }}")
+        if [ -n "$EXTRA_GN_ARGS" ]; then
+          GN_EXTRA_ARGS+=(--gn-args="$EXTRA_GN_ARGS")
         fi
         python3 lynxtron_tools/gn/gn.py --linux-cpu ${{ inputs.build-arch }} "${GN_EXTRA_ARGS[@]}"
         ninja -C out/Release lynxtron_app

@@ -50,8 +50,8 @@ async function checkNativePixels(title) {
   let green;
   for (let attempt = 0; attempt < 20; ++attempt) {
     await delay(50);
-    const row = execFileSync('magick', [
-      'import', '-window', title, '-crop', '400x1+0+68', '-depth', '8', 'rgb:-',
+    const row = execFileSync('import', [
+      '-window', title, '-crop', '400x1+0+68', '-depth', '8', 'rgb:-',
     ], { timeout: 3000 });
     assert.equal(row.length, 400 * 3);
     green = samples.map(x => row[x * 3 + 1]);
